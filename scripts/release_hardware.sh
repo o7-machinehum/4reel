@@ -1,8 +1,8 @@
 #!/bin/bash
 
-VER="r0.1"
+VER="r0.2"
 PRJ="4reel_ee"
-PRJDIR="4reel_ee/"
+PRJDIR="rv1103/"
 
 cd $PRJDIR
 mkdir out/$VER  2>/dev/null
