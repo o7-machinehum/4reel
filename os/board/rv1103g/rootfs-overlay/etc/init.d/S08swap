@@ -1,0 +1,33 @@
+#!/bin/sh
+
+[ "${1-}" = start ] || exit 0
+
+swapfile=/swapfile
+pending=/swapfile.new
+
+start_swap() {
+	exec 9>/run/sd-swap.lock
+	flock -x 9 || return 1
+	grep -q "^$swapfile[[:space:]]" /proc/swaps && return 0
+
+	if [ ! -e "$swapfile" ]; then
+		rm -f "$pending" || return 1
+		# Leave at least 16 MiB free on the SD root filesystem.
+		available=$(df -Pk / | awk 'NR == 2 { print $4 }')
+		[ "${available:-0}" -ge 81920 ] || return 1
+		umask 077
+		trap 'rm -f "$pending"' EXIT
+		dd if=/dev/zero of="$pending" bs=1M count=64 conv=fsync || return 1
+		mkswap "$pending" && mv "$pending" "$swapfile" || return 1
+	fi
+
+	[ -f "$swapfile" ] && [ ! -L "$swapfile" ] || return 1
+	echo 10 > /proc/sys/vm/swappiness || return 1
+	chmod 0600 "$swapfile" && swapon "$swapfile"
+}
+
+if start_swap; then
+	logger -t sd-swap "SD swap is active at $swapfile."
+else
+	logger -t sd-swap "Could not enable SD swap at $swapfile."
+fi

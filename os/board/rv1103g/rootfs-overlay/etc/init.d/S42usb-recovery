@@ -1,0 +1,43 @@
+#!/bin/sh
+
+pidfile=/run/usb-recovery.pid
+udc=/sys/class/udc/ffb00000.usb
+
+case "${1-}" in
+	start)
+		[ -w "$udc/soft_connect" ] || exit 0
+		start-stop-daemon -S -q -b -m -p "$pidfile" -x /bin/busybox -- sh "$0" run
+		;;
+	stop)
+		start-stop-daemon -K -q -p "$pidfile" -x /bin/busybox
+		rm -f "$pidfile"
+		;;
+	run)
+		connected=0
+		missed=0
+		while sleep 5; do
+			read -r state < "$udc/state" || exit 1
+			carrier=0
+			read -r carrier 2>/dev/null < /sys/class/net/usb0/carrier || carrier=0
+			if [ "$state" = configured ] && [ "$carrier" = 1 ]; then
+				connected=1
+				missed=0
+				continue
+			fi
+			if [ "$state" = suspended ]; then
+				missed=0
+				continue
+			fi
+			[ "$connected" -eq 1 ] || continue
+			missed=$((missed + 1))
+			[ "$missed" -ge 3 ] || continue
+			logger -t usb-recovery "USB Ethernet link down (gadget state: $state). Reconnecting."
+			printf 'disconnect\n' > "$udc/soft_connect"
+			sleep 1
+			printf 'connect\n' > "$udc/soft_connect" ||
+				logger -t usb-recovery "Could not reconnect USB gadget."
+			missed=0
+			sleep 30
+		done
+		;;
+esac

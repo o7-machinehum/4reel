@@ -1,0 +1,124 @@
+From: 4reel <dev@4reel.local>
+Subject: [PATCH] rknpu: retain DMA buffers for the lifetime of each memory handle
+
+A DMA buffer allocated by RKNPU must stay referenced until the NPU handle
+is destroyed. Applications can close a DMA buffer fd before releasing its
+NPU handle, including when setup fails. Hold an independent reference for
+the session and publish new fds only after setup succeeds.
+
+--- a/drivers/rknpu/rknpu_mem.c
++++ b/drivers/rknpu/rknpu_mem.c
+@@ -4,6 +4,7 @@
+  * Author: Felix Zeng <felix.zeng@rock-chips.com>
+  */
+ 
++#include <linux/file.h>
+ #include <linux/version.h>
+ #include <linux/rk-dma-heap.h>
+ 
+@@ -81,6 +82,7 @@
+ 	struct rknpu_mem_object *rknpu_obj = NULL;
+ 	struct rknpu_session *session = NULL;
+ 	int fd;
++	bool export_fd;
+ 	unsigned int in_size = _IOC_SIZE(cmd);
+ 	unsigned int k_size = sizeof(struct rknpu_mem_create);
+ 	char *k_data = (char *)&args;
+@@ -100,7 +102,8 @@
+ 	if (!rknpu_obj)
+ 		return -ENOMEM;
+ 
+-	if (args.handle > 0) {
++	export_fd = args.handle <= 0;
++	if (!export_fd) {
+ 		fd = args.handle;
+ 
+ 		dmabuf = dma_buf_get(fd);
+@@ -110,7 +113,6 @@
+ 		}
+ 
+ 		rknpu_obj->dmabuf = dmabuf;
+-		rknpu_obj->owner = 0;
+ 	} else {
+ 		/* Start test kernel alloc/free dma buf */
+ 		dmabuf = rk_dma_heap_buffer_alloc(rknpu_dev->heap, args.size,
+@@ -124,13 +126,12 @@
+ 		}
+ 
+ 		rknpu_obj->dmabuf = dmabuf;
+-		rknpu_obj->owner = 1;
+-
+-		fd = dma_buf_fd(dmabuf, O_CLOEXEC | O_RDWR);
++
++		fd = get_unused_fd_flags(O_CLOEXEC);
+ 		if (fd < 0) {
+-			LOG_ERROR("dmabuf fd get failed\n");
+-			ret = -EFAULT;
+-			goto err_free_dma_buf;
++			ret = fd;
++			dma_buf_put(dmabuf);
++			goto err_free_obj;
+ 		}
+ 	}
+ 
+@@ -188,10 +189,13 @@
+ 		ret = -EFAULT;
+ 		goto err_unmap_kv_addr;
+ 	}
++	if (export_fd)
++		get_dma_buf(dmabuf);
+ 	list_add_tail(&rknpu_obj->head, &session->list);
+-
+ 	spin_unlock(&rknpu_dev->lock);
+ 
++	if (export_fd)
++		fd_install(fd, dmabuf->file);
+ 	return 0;
+ 
+ err_unmap_kv_addr:
+@@ -203,10 +207,9 @@
+ 	dma_buf_detach(dmabuf, attachment);
+ 
+ err_free_dma_buf:
+-	if (rknpu_obj->owner)
+-		rk_dma_heap_buffer_free(dmabuf);
+-	else
+-		dma_buf_put(dmabuf);
++	if (export_fd)
++		put_unused_fd(fd);
++	dma_buf_put(dmabuf);
+ 
+ err_free_obj:
+ 	kfree(rknpu_obj);
+@@ -269,8 +272,7 @@
+ 					 DMA_BIDIRECTIONAL);
+ 		dma_buf_detach(rknpu_obj->dmabuf, rknpu_obj->attachment);
+ 
+-		if (!rknpu_obj->owner)
+-			dma_buf_put(rknpu_obj->dmabuf);
++		dma_buf_put(rknpu_obj->dmabuf);
+ 
+ 		kfree(rknpu_obj);
+ 	}
+--- a/drivers/rknpu/rknpu_drv.c
++++ b/drivers/rknpu/rknpu_drv.c
+@@ -577,8 +577,7 @@
+ 					 DMA_BIDIRECTIONAL);
+ 		dma_buf_detach(entry->dmabuf, entry->attachment);
+ 
+-		if (!entry->owner)
+-			dma_buf_put(entry->dmabuf);
++		dma_buf_put(entry->dmabuf);
+ 
+ 		list_del(&entry->head);
+ 		kfree(entry);
+--- a/drivers/rknpu/include/rknpu_mem.h
++++ b/drivers/rknpu/include/rknpu_mem.h
+@@ -35,7 +35,6 @@
+ 	struct dma_buf *dmabuf;
+ 	struct dma_buf_attachment *attachment;
+ 	struct list_head head;
+-	unsigned int owner;
+ };
+ 
+ int rknpu_mem_create_ioctl(struct rknpu_device *rknpu_dev, struct file *file,

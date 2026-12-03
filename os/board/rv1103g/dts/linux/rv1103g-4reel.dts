@@ -36,6 +36,10 @@
 	};
 };
 
+&npu {
+	status = "okay";
+};
+
 &csi2_dphy_hw {
 	status = "okay";
 };
@@ -351,7 +355,5 @@
 
 &usbdrd_dwc3 {
 	dr_mode = "peripheral";
-	/* 12 Mbps diagnostic cap; remove to restore 480 Mbps high-speed. */
-	maximum-speed = "full-speed";
 	status = "okay";
 };

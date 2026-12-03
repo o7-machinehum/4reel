@@ -12,7 +12,7 @@ FOURREEL_WEB_DEPENDENCIES = rockchip-rve
 
 define FOURREEL_WEB_BUILD_CMDS
 	$(TARGET_CC) $(TARGET_CFLAGS) -std=c11 -Wall -Wextra -DFOURREEL_RVE \
-		$(@D)/server.c $(@D)/http.c $(@D)/depth.c $(@D)/rve_sad.c \
+		$(@D)/server.c $(@D)/http.c $(@D)/depth.c $(@D)/stereo_sad.c $(@D)/rve_sad.c \
 		$(@D)/rve_memory.c $(TARGET_LDFLAGS) -Wl,--gc-sections \
 		-Wl,--wrap=rve_drm_init,--wrap=rve_drm_deinit \
 		-Wl,--wrap=RVE_DRM_MmzAlloc,--wrap=RVE_DRM_MmzFree \

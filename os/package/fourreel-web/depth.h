@@ -21,6 +21,12 @@ struct CalPoint {
 	double distance_mm;
 };
 
+struct StereoAlignment {
+	int vertical_px;
+	unsigned frames_until_check;
+	int valid;
+};
+
 /* Returns 0 on success, -1 with an explanation in error on invalid samples. */
 int calibration_solve(const struct CalPoint *near, const struct CalPoint *far,
 		      struct Calibration *out, char *error, size_t error_size);
@@ -30,8 +36,15 @@ int calibration_solve(const struct CalPoint *near, const struct CalPoint *far,
  * Input frames are contiguous 8-bit grayscale. The function is not reentrant.
  */
 void depth_compute(const uint8_t *left, const uint8_t *right,
-		   const struct Calibration *cal, uint8_t *visual,
-		   uint16_t *depth_mm);
+		   const struct Calibration *cal, struct StereoAlignment *alignment,
+		   uint8_t *visual, uint16_t *depth_mm);
+
+void stereo_sad_compute(const uint8_t *left, const uint8_t *right,
+			int min_d, int max_d, int vertical,
+			const struct Calibration *cal,
+			uint8_t *visual, uint16_t *depth_mm);
+double stereo_sad_milliseconds(void);
+unsigned stereo_sad_disparities(void);
 
 /* Returns 0 on success. Exercises the solver and a synthetic stereo pair. */
 int depth_self_test(void);

@@ -41,8 +41,8 @@
     .depth-key { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: .35rem; margin-top: .5rem; text-align: center; font-size: .85rem; }
     .depth-swatch { display: block; height: .85rem; margin-bottom: .2rem; border: 1px solid #667981; border-radius: .2rem; }
     .photo { position: relative; width: 100%; aspect-ratio: 8 / 5; background: #0a0e10; overflow: hidden; border: 1px solid #39474e; border-radius: .4rem; }
-    .photo img { width: 100%; height: 100%; object-fit: contain; display: block; }
-    .photo img[hidden] { display: none; }
+    .photo img, .photo canvas { width: 100%; height: 100%; object-fit: contain; display: block; }
+    .photo img[hidden], .photo canvas[hidden] { display: none; }
     .empty { position: absolute; inset: 0; display: grid; place-items: center; padding: 1rem; text-align: center; color: #8899a3; }
     .empty[hidden] { display: none; }
     .snapshot .photo img { cursor: crosshair; }
@@ -89,12 +89,14 @@
     <div id="error" role="alert" hidden></div>
     <nav class="tabs" role="tablist" aria-label="Camera tools">
       <button id="tab-view" role="tab" aria-selected="true" aria-controls="panel-view" data-tab="view">Viewing / Depth</button>
+      <button id="tab-models" role="tab" aria-selected="false" aria-controls="panel-models" tabindex="-1" data-tab="models">Models</button>
       <button id="tab-profiling" role="tab" aria-selected="false" aria-controls="panel-profiling" tabindex="-1" data-tab="profiling">Profiling</button>
       <button id="tab-calibration" role="tab" aria-selected="false" aria-controls="panel-calibration" tabindex="-1" data-tab="calibration">Calibration</button>
       <button id="tab-focus" role="tab" aria-selected="false" aria-controls="panel-focus" tabindex="-1" data-tab="focus">Focus</button>
     </nav>
     <div class="panel row">
       <button id="capture" type="button" aria-pressed="false">Start depth capture</button>
+      <label id="preview-contrast" class="check"><input id="display-contrast" type="checkbox" checked> Auto contrast</label>
       <span id="capture-mode">Depth mode · 160 × 100</span>
       <span class="metric">Frames: <span id="frames">—</span></span>
       <span class="metric">Pair timing: <span id="pair-delta">—</span></span>
@@ -103,15 +105,15 @@
     <section class="panel" aria-labelledby="live-title">
       <h2 id="live-title">Live images</h2>
       <div class="grid">
-        <figure><div class="photo"><img id="live-left" alt="Live left camera" hidden><span id="empty-left" class="empty">Start capture to view the left camera</span></div><figcaption>Left camera</figcaption></figure>
-        <figure><div class="photo"><img id="live-right" alt="Live right camera" hidden><span id="empty-right" class="empty">Start capture to view the right camera</span></div><figcaption>Right camera</figcaption></figure>
+        <figure><div class="photo"><canvas id="live-left" role="img" aria-label="Live left camera" hidden></canvas><span id="empty-left" class="empty">Start capture to view the left camera</span></div><figcaption>Left camera</figcaption></figure>
+        <figure><div class="photo"><canvas id="live-right" role="img" aria-label="Live right camera" hidden></canvas><span id="empty-right" class="empty">Start capture to view the right camera</span></div><figcaption>Right camera</figcaption></figure>
       </div>
     </section>
     <section class="panel" aria-labelledby="depth-title">
       <h2 id="depth-title">Depth map</h2>
       <div class="grid">
         <figure>
-          <div class="photo"><img id="live-depth" alt="Color depth map" hidden><span id="empty-depth" class="empty">Start capture to view depth</span></div>
+          <div class="photo"><canvas id="live-depth" role="img" aria-label="Color depth map" hidden></canvas><span id="empty-depth" class="empty">Start capture to view depth</span></div>
           <figcaption>
             <div id="depth-key" class="depth-key" aria-label="Depth colour to distance legend"></div>
             <small id="depth-key-note">Calibrate to show approximate distances. Black = unreliable.</small>
@@ -129,6 +131,26 @@
       <p id="accel" aria-live="polite">Waiting for sensor data…</p>
       <p class="muted">Values are sensor-axis acceleration in m/s², not world coordinates.</p>
     </section>
+    </div>
+    <div id="panel-models" role="tabpanel" aria-labelledby="tab-models" hidden>
+      <section class="panel" aria-labelledby="models-title">
+        <h2 id="models-title">YOLOv5 detections</h2>
+        <div class="grid">
+          <figure>
+            <div class="photo">
+              <canvas id="models-frame" width="640" height="400" role="img" aria-label="Latest left camera frame analyzed by YOLOv5" hidden></canvas>
+              <span id="models-empty" class="empty">Waiting for an analyzed frame</span>
+            </div>
+            <figcaption>Latest analyzed frame · Left camera</figcaption>
+          </figure>
+          <div>
+            <p><a href="http://192.168.77.1:8080/models">Configure models</a></p>
+            <p id="models-status" role="status"></p>
+            <ul id="models-detections" aria-label="Detected objects"></ul>
+            <p id="models-trigger"></p>
+          </div>
+        </div>
+      </section>
     </div>
     <div id="panel-profiling" role="tabpanel" aria-labelledby="tab-profiling" hidden>
     <section class="panel" aria-labelledby="diag-title">
@@ -160,7 +182,7 @@
       <div class="row">
         <form id="settings" class="row">
           <label class="check"><input id="auto-exposure" name="auto_exposure" type="checkbox"> Auto exposure</label>
-          <label>Exposure <input id="exposure" name="exposure" type="number" min="4" max="3652" step="1" required></label>
+          <label>Exposure <input id="exposure" name="exposure" type="number" min="4" max="3500" step="1" required></label>
           <label>Gain <input id="gain" name="gain" type="number" min="16" max="248" step="1" required></label>
           <button type="submit">Apply settings</button>
         </form>
@@ -192,7 +214,7 @@
           <a id="focus-download" href="/api/focus.bmp" download="focus.bmp" hidden>Download full-resolution frame</a>
         </div>
         <p>Native <strong>1280 × 800</strong>, one camera at a time. Turn the lens gently to focus; these lenses have no motorized autofocus.</p>
-        <p class="muted">Depth matching pauses while focusing. Full-resolution BMP frames are about 1 MB, so updates are slower over 12 Mbps USB. Auto-exposure/gain controls are on <button class="link-button" id="focus-settings" type="button">Calibration</button>.</p>
+        <p class="muted">Depth matching pauses while focusing. Auto-exposure and gain controls are on <button class="link-button" id="focus-settings" type="button">Calibration</button>.</p>
         <p class="muted">Place a high-contrast target near the centre and use 1:1 pixels to inspect detail. Auto exposure adjusts on each focus frame; disable it in Calibration to hold brightness steady while turning the lens.</p>
         <p id="focus-feedback" role="status">Select a camera and start focus capture. Switching tabs does not change capture mode.</p>
         <div id="focus-viewport"><img id="focus-image" alt="Full-resolution selected camera for manual focusing" hidden></div>
@@ -212,11 +234,23 @@
     let settingsDirty = false;
     let actionError = '';
     let statusRequest = null;
+    let modelsRequest = false;
+    const cameraTone = { lut: null, updated: 0 };
+    const modelTone = { lut: null, updated: 0 };
+    const modelPixels = document.createElement('canvas');
+    modelPixels.width = 320;
+    modelPixels.height = 200;
+    const modelPixelContext = modelPixels.getContext('2d');
     const pollIntervalMs = 100;
     const liveSides = ['left', 'right', 'depth'];
+    const liveViews = liveSides.map(side => {
+      const canvas = $(`live-${side}`);
+      return { canvas, context: canvas.getContext('2d'), empty: $(`empty-${side}`), image: null };
+    });
 
     function selectTab(name) {
       activeTab = name;
+      $('preview-contrast').hidden = name !== 'view' && name !== 'models';
       for (const button of document.querySelectorAll('[role=tab]')) {
         const selected = button.dataset.tab === name;
         button.setAttribute('aria-selected', String(selected));
@@ -224,6 +258,7 @@
         $(`panel-${button.dataset.tab}`).hidden = !selected;
       }
       shownFrame = focusShownFrame = -1;
+      if (name === 'models') refreshModels();
     }
     const tabs = [...document.querySelectorAll('[role=tab]')];
     for (const [index, button] of tabs.entries()) {
@@ -335,7 +370,7 @@
     function renderDiagnostics(diagnostics) {
       $('diag-backend').textContent = diagnostics?.depth_backend || 'Depth backend unavailable';
       $('diag-sad').textContent = Number.isFinite(diagnostics?.sad_ms)
-        ? `SAD submissions: ${diagnostics.sad_ms.toFixed(1)} ms / ${diagnostics.sad_passes} passes`
+        ? `SAD search: ${diagnostics.sad_ms.toFixed(1)} ms / ${diagnostics.sad_passes} disparities`
         : 'SAD: —';
       const outputFps = diagnosticNumber(diagnostics, 'output_fps');
       const rawLeft = diagnosticNumber(diagnostics, 'raw_fps_left');
@@ -422,14 +457,176 @@
       }
     }
 
-    for (const side of liveSides) {
-      const img = $(`live-${side}`);
-      img.onload = () => {
-        const available = state.capture && state.mode !== 'focus';
-        img.hidden = !available;
-        $(`empty-${side}`).hidden = available;
+    function refreshTone(tone, length, sample, blackFloor, gamma) {
+      const now = performance.now();
+      if (tone.lut && now - tone.updated < 250) return;
+      const histogram = new Uint32Array(256);
+      let count = 0;
+      for (let i = 0; i < length; i += 8) {
+        histogram[sample(i)]++;
+        count++;
+      }
+      const percentile = fraction => {
+        let remaining = Math.ceil(count * fraction);
+        for (let i = 0; i < histogram.length; i++) {
+          remaining -= histogram[i];
+          if (remaining <= 0) return i;
+        }
+        return 255;
       };
-      img.onerror = () => { img.hidden = true; $(`empty-${side}`).hidden = false; };
+      const black = Math.min(191, Math.max(blackFloor, percentile(.02)));
+      const white = Math.min(255, Math.max(black + 64, percentile(.96)));
+      tone.black = tone.lut ? .6 * tone.black + .4 * black : black;
+      tone.white = tone.lut ? .6 * tone.white + .4 * white : white;
+      tone.lut = Uint8Array.from({ length: 256 }, (_, value) => {
+        if (value <= tone.black) return 0;
+        if (value <= tone.white) return Math.round(224 * Math.pow((value - tone.black) / (tone.white - tone.black), gamma));
+        return Math.round(224 + 31 * (value - tone.white) / (255 - tone.white));
+      });
+      tone.updated = now;
+    }
+
+    $('display-contrast').addEventListener('change', () => {
+      shownFrame = -1;
+      cameraTone.lut = modelTone.lut = null;
+      refreshModels();
+    });
+
+    function drawPreview(packet) {
+      const paletteBytes = 1024;
+      const headerBytes = 8 + 2 * paletteBytes;
+      if (packet.byteLength < headerBytes) throw new Error('Incomplete stereo preview');
+      const header = new DataView(packet);
+      const frame = header.getUint32(0, true);
+      const width = header.getUint16(4, true);
+      const height = header.getUint16(6, true);
+      const pixels = width * height;
+      if (!pixels || packet.byteLength !== headerBytes + 3 * pixels) {
+        throw new Error('Invalid stereo preview');
+      }
+      if (frame === shownFrame) return;
+      const bytes = new Uint8Array(packet);
+      const contrast = $('display-contrast').checked;
+      if (contrast) refreshTone(cameraTone, 2 * pixels, index => bytes[headerBytes + index], 16, .65);
+      liveViews.forEach((view, index) => {
+        if (!view.image || view.image.width !== width || view.image.height !== height) {
+          view.canvas.width = width;
+          view.canvas.height = height;
+          view.image = view.context.createImageData(width, height);
+        }
+        const palette = index === 2 ? 8 + paletteBytes : 8;
+        const plane = headerBytes + index * pixels;
+        const rgba = view.image.data;
+        for (let i = 0, j = 0; i < pixels; i++, j += 4) {
+          if (contrast && index !== 2) {
+            rgba[j] = rgba[j + 1] = rgba[j + 2] = cameraTone.lut[bytes[plane + i]];
+            rgba[j + 3] = 255;
+            continue;
+          }
+          const color = palette + 4 * bytes[plane + i];
+          rgba[j] = bytes[color + 2];
+          rgba[j + 1] = bytes[color + 1];
+          rgba[j + 2] = bytes[color];
+          rgba[j + 3] = 255;
+        }
+        view.context.putImageData(view.image, 0, 0);
+        view.canvas.hidden = false;
+        view.empty.hidden = true;
+      });
+      shownFrame = frame;
+    }
+
+    function previewVisible() {
+      return activeTab === 'view' && state.capture && state.mode !== 'focus' && !document.hidden;
+    }
+
+    async function pollPreview() {
+      const start = performance.now();
+      try {
+        if (!previewVisible()) return;
+        const response = await checked(await fetch('/api/preview', {
+          cache: 'no-store', signal: AbortSignal.timeout(500)
+        }));
+        const packet = await response.arrayBuffer();
+        if (previewVisible()) drawPreview(packet);
+      } catch {
+        // Keep the last complete frame visible during a transient failure.
+      } finally {
+        const interval = previewVisible() ? 28 : 100;
+        setTimeout(pollPreview, Math.max(0, interval - (performance.now() - start)));
+      }
+    }
+
+    function drawModelFrame(encoded, detections, labels) {
+      const gray = atob(encoded);
+      if (gray.length !== modelPixels.width * modelPixels.height) throw new Error('Invalid model frame');
+      const contrast = $('display-contrast').checked;
+      if (contrast) refreshTone(modelTone, gray.length, index => gray.charCodeAt(index), 0, 1);
+      const image = modelPixelContext.createImageData(modelPixels.width, modelPixels.height);
+      for (let i = 0, j = 0; i < gray.length; i++, j += 4) {
+        const value = gray.charCodeAt(i);
+        image.data[j] = image.data[j + 1] = image.data[j + 2] = contrast ? modelTone.lut[value] : value;
+        image.data[j + 3] = 255;
+      }
+      modelPixelContext.putImageData(image, 0, 0);
+      const canvas = $('models-frame');
+      const context = canvas.getContext('2d');
+      context.drawImage(modelPixels, 0, 0, canvas.width, canvas.height);
+      context.strokeStyle = '#95f0c1';
+      context.lineWidth = 2;
+      context.font = 'bold 14px system-ui';
+      for (const detection of detections) {
+        const [left, top, right, bottom] = detection.bounds;
+        const x = left * canvas.width / 1000;
+        const y = top * canvas.height / 1000;
+        context.strokeRect(x, y, (right - left) * canvas.width / 1000, (bottom - top) * canvas.height / 1000);
+        const text = `${labels[detection.class_id]} ${detection.confidence / 10}%`;
+        const labelWidth = context.measureText(text).width + 8;
+        const labelX = Math.min(x, canvas.width - labelWidth);
+        const labelY = Math.max(0, y - 18);
+        context.fillStyle = '#95f0c1';
+        context.fillRect(labelX, labelY, labelWidth, 18);
+        context.fillStyle = '#101519';
+        context.fillText(text, labelX + 4, labelY + 14);
+      }
+    }
+
+    async function refreshModels() {
+      if (activeTab !== 'models' || document.hidden || modelsRequest) return;
+      modelsRequest = true;
+      try {
+        const response = await checked(await fetch('http://192.168.77.1:8080/models/preview', {
+          cache: 'no-store', signal: AbortSignal.timeout(1500)
+        }));
+        const { report, labels, frame } = await response.json();
+        if (activeTab !== 'models') return;
+        const model = report?.settings.model === 'detail' ? 'Detail' : 'Nano';
+        $('models-title').textContent = report ? `YOLOv5 ${model} detections` : 'YOLOv5 detections';
+        const detections = report?.detections || [];
+        const statuses = {
+          disabled: 'Object detection is off.',
+          waiting_for_camera: 'Waiting for stereo capture.',
+          detecting: detections.length ? '' : 'No objects detected.',
+          worker_failed: 'YOLOv5 inference failed.'
+        };
+        $('models-status').textContent = report ? statuses[report.status] : 'YOLOv5 is unavailable on this device.';
+        $('models-detections').replaceChildren(...detections.map(item => {
+          const entry = document.createElement('li');
+          entry.textContent = `${labels[item.class_id]} · ${item.confidence / 10}%`;
+          return entry;
+        }));
+        const trigger = report?.latest_trigger;
+        $('models-trigger').textContent = trigger
+          ? `Last trigger: ${labels[trigger.class_id]} · ${report.trigger_count} since service start`
+          : '';
+        if (frame) drawModelFrame(frame, detections, labels);
+        $('models-frame').hidden = !frame;
+        $('models-empty').hidden = Boolean(frame);
+      } catch {
+        $('models-status').textContent = 'Could not reach the model service.';
+      } finally {
+        modelsRequest = false;
+      }
     }
 
     $('focus-image').onload = () => {
@@ -518,23 +715,17 @@
       renderDepthLegend(next);
       $('calibration-state').textContent = next.calibrated
         ? `Calibrated · disparity offset ${next.offset_px.toFixed(1)} px · scale ${next.scale_px_mm.toFixed(1)} px·mm · vertical offset ${next.vertical_px.toFixed(1)} px`
-        : 'Not calibrated: depth is relative until you complete the steps below.';
+        : Number.isInteger(next.auto_vertical_px)
+          ? `Relative depth · automatic vertical alignment ${next.auto_vertical_px} px`
+          : 'Relative depth · complete calibration for distances in millimetres.';
       $('accel').textContent = next.accel
         ? `X ${next.accel.x.toFixed(3)} · Y ${next.accel.y.toFixed(3)} · Z ${next.accel.z.toFixed(3)}`
         : 'No accelerometer reading available';
       if (!depthRunning) {
         shownFrame = -1;
-        for (const side of liveSides) {
-          $(`live-${side}`).hidden = true;
-          $(`empty-${side}`).hidden = false;
-        }
-      }
-      if (activeTab === 'view' && depthRunning && next.frame > 0 && next.frame !== shownFrame &&
-          liveSides.every(side => $(`live-${side}`).complete)) {
-        shownFrame = next.frame;
-        const cacheKey = `${Date.now()}-${next.frame}`;
-        for (const side of liveSides) {
-          setImage(`live-${side}`, `/api/${side}.bmp?t=${cacheKey}`);
+        for (const view of liveViews) {
+          view.canvas.hidden = true;
+          view.empty.hidden = false;
         }
       }
       if (activeTab === 'focus' && focusRunning && next.frame > 0 &&
@@ -706,6 +897,8 @@
     });
 
     poll();
+    pollPreview();
+    setInterval(refreshModels, 125);
   </script>
 </body>
 </html>

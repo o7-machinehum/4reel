@@ -1,11 +1,10 @@
 #define _POSIX_C_SOURCE 200809L
 #include "rve_sad.h"
 #include "rve_abi.h"
+#include "depth.h"
 #include <errno.h>
-#include <math.h>
 #include <stdio.h>
 #include <string.h>
-#include <time.h>
 #include <unistd.h>
 
 #define BLOCK 4
@@ -21,19 +20,8 @@ static void *memory[3];
 static RveImage input[2], output;
 static int initialized, state;
 static char status[96] = "RVE SAD pending first frame";
-static double elapsed_ms;
-static unsigned passes;
 
 const char *rve_sad_status(void) { return status; }
-double rve_sad_milliseconds(void) { return elapsed_ms; }
-unsigned rve_sad_passes(void) { return passes; }
-
-static double now_ms(void)
-{
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return t.tv_sec * 1000.0 + t.tv_nsec / 1000000.0;
-}
 
 void rve_sad_close(void)
 {
@@ -147,107 +135,5 @@ int rve_sad_self_test(void)
     }
     state = 1;
     snprintf(status, sizeof(status), "RVE SAD 4x4 (40x25 depth grid)");
-    return 0;
-}
-
-int rve_depth_compute(const uint8_t *left, const uint8_t *right,
-                      int min_d, int max_d, int vertical,
-                      const struct Calibration *cal,
-                      uint8_t *visual, uint16_t *depth_mm)
-{
-    elapsed_ms = 0;
-    passes = 0;
-    if (rve_sad_self_test())
-        return -1;
-    uint16_t best[COUNT], second[COUNT];
-    int16_t disparity[COUNT];
-    uint8_t textured[COUNT];
-    memset(best, 0xff, sizeof(best));
-    memset(second, 0xff, sizeof(second));
-    memset(disparity, 0, sizeof(disparity));
-    for (int y = 0; y < ROWS; ++y)
-        for (int x = 0; x < COLS; ++x) {
-            int lo = 255, hi = 0;
-            for (int dy = 0; dy < BLOCK; ++dy)
-                for (int dx = 0; dx < BLOCK; ++dx) {
-                    int v = left[(y * BLOCK + dy) * DEPTH_W + x * BLOCK + dx];
-                    if (v < lo) lo = v;
-                    if (v > hi) hi = v;
-                }
-            textured[y * COLS + x] = hi - lo >= 12;
-        }
-    if (sync_block(0, 0))
-        return fail("left-image DMA synchronization failed");
-    memcpy(RK_MPI_MB_Handle2VirAddr(memory[0]), left, IMAGE_BYTES);
-    if (sync_block(0, 1))
-        return fail("left-image DMA synchronization failed");
-    for (int d = min_d; d <= max_d; ++d) {
-        if (sync_block(1, 0))
-            return fail("right-image DMA synchronization failed");
-        uint8_t *shifted = RK_MPI_MB_Handle2VirAddr(memory[1]);
-        memset(shifted, 0, IMAGE_BYTES);
-        int first_x = d > 0 ? d : 0;
-        int last_x = d < 0 ? DEPTH_W + d : DEPTH_W;
-        for (int y = 0; y < DEPTH_H; ++y)
-            if (y + vertical >= 0 && y + vertical < DEPTH_H)
-                memcpy(shifted + y * DEPTH_W + first_x,
-                       right + (y + vertical) * DEPTH_W + first_x - d,
-                       last_x - first_x);
-        if (sync_block(1, 1))
-            return fail("right-image DMA synchronization failed");
-        double start = now_ms();
-        if (submit())
-            return fail("hardware SAD submission failed");
-        elapsed_ms += now_ms() - start;
-        ++passes;
-        if (sync_block(2, 0))
-            return fail("cost-buffer DMA synchronization failed");
-        const uint16_t *cost = RK_MPI_MB_Handle2VirAddr(memory[2]);
-        for (int y = 0; y < ROWS; ++y) {
-            if (y * BLOCK + vertical < 0 ||
-                (y + 1) * BLOCK + vertical > DEPTH_H)
-                continue;
-            for (int x = 0; x < COLS; ++x) {
-                int i = y * COLS + x;
-                if (!textured[i] || x * BLOCK < first_x ||
-                    (x + 1) * BLOCK > last_x)
-                    continue;
-                uint16_t value = cost[y * OUT_STRIDE + x];
-                if (value < best[i]) {
-                    second[i] = best[i]; best[i] = value; disparity[i] = d;
-                } else if (value < second[i]) {
-                    second[i] = value;
-                }
-            }
-        }
-        if (sync_block(2, 1))
-            return fail("cost-buffer DMA synchronization failed");
-    }
-    for (int y = 0; y < ROWS; ++y)
-        for (int x = 0; x < COLS; ++x) {
-            int i = y * COLS + x;
-            /* Average residual <=24 gray levels, distinct best candidate. */
-            if (best[i] > 384 || second[i] == UINT16_MAX ||
-                second[i] - best[i] < 32 || second[i] * 10 < best[i] * 12)
-                continue;
-            double parallax = disparity[i] - (cal && cal->valid ? cal->offset_px : 0);
-            if (parallax == 0 || (!(cal && cal->valid) && parallax < 0))
-                continue;
-            uint16_t mm = 0;
-            if (cal && cal->valid) {
-                double distance = cal->scale_px_mm / parallax;
-                if (!isfinite(distance) || distance < 1 || distance > 65535)
-                    continue;
-                mm = (uint16_t)(distance + 0.5);
-            }
-            uint8_t color = 1 + (uint8_t)(fmin(fabs(parallax), MAX_DISPARITY) *
-                                        254 / MAX_DISPARITY + 0.5);
-            for (int dy = 0; dy < BLOCK; ++dy)
-                for (int dx = 0; dx < BLOCK; ++dx) {
-                    int p = (y * BLOCK + dy) * DEPTH_W + x * BLOCK + dx;
-                    visual[p] = color;
-                    depth_mm[p] = mm;
-                }
-        }
     return 0;
 }

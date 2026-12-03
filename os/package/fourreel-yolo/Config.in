@@ -1,0 +1,4 @@
+config BR2_PACKAGE_FOURREEL_YOLO
+	bool "4reel YOLOv5 inference"
+	help
+	  Fixed YOLOv5 COCO model and RKNN runtime for the RV1103 NPU.

@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <linux/rkcif-config.h>
 #include <linux/videodev2.h>
 #include <math.h>
 #include <poll.h>
@@ -19,6 +20,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
+
 #include "depth.h"
 #include "rve_sad.h"
 #include "http.h"
@@ -29,8 +34,11 @@
 #define MAX_BUFFERS 4
 #define BMP_BYTES (14 + 40 + 1024 + PIXELS)
 #define FOCUS_BMP_BYTES (14 + 40 + 1024 + RAW_W * RAW_H)
+#define PREVIEW_HEADER_BYTES (8 + 2 * 1024)
+#define MODEL_W (RAW_W / 4)
+#define MODEL_H (RAW_H / 4)
+#define MODEL_INTERVAL_MS 125
 #define FOCUS_INTERVAL_MS 250
-#define PROCESS_INTERVAL_MS 33
 /* Fixed physical labels: the former "Swap cameras" enabled mapping. */
 #define LEFT_CAMERA 1
 #define RIGHT_CAMERA 0
@@ -42,8 +50,11 @@
 #define AE_LOW 110
 #define AE_HIGH 145
 #define AE_CLIP_PERCENT 0.5
+#define AE_DARK_CLIP_PERCENT 2.5
 #define AE_MOTION_EXPOSURE 900
 #define AE_INTERVAL_FRAMES 5
+/* The OV9281 shows alternating-row artifacts near the nominal 3652-line limit. */
+#define CAMERA_MAX_EXPOSURE 3500
 
 struct CameraBuffer {
     void *data;
@@ -57,6 +68,7 @@ struct Camera {
     unsigned stride;
     unsigned height;
     int scaled;
+    int word_raw;
     struct CameraBuffer buffers[MAX_BUFFERS];
     uint8_t image[PIXELS];
     int fresh;
@@ -104,6 +116,7 @@ struct Server {
     uint8_t depth_visual[PIXELS];
     uint16_t depth_mm[PIXELS];
     struct Calibration calibration;
+    struct StereoAlignment alignment;
     uint64_t frame;
     int64_t last_pair_ms;
     double pair_delta_ms;
@@ -111,6 +124,9 @@ struct Server {
     int focus_mode;
     int focus_side;
     uint8_t *focus_bmp;
+    int model_requested;
+    uint32_t model_frame_id;
+    int64_t model_frame_ms;
     int exposure;
     int gain;
     int auto_exposure;
@@ -124,10 +140,14 @@ struct Server {
 };
 
 static struct Server server;
-static uint8_t bmp[BMP_BYTES];
+static uint8_t gray_bmp[BMP_BYTES], color_bmp[BMP_BYTES];
+static uint8_t preview[PREVIEW_HEADER_BYTES + 3 * PIXELS];
+static uint8_t model_frame[8 + MODEL_W * MODEL_H];
 static uint8_t depth_pgm[32 + PIXELS * 2];
 static char json[3072];
 static void init_bmp(uint8_t *out, unsigned width, unsigned height, int depth_palette);
+static void put16(uint8_t *out, uint16_t value);
+static void put32(uint8_t *out, uint32_t value);
 static volatile sig_atomic_t stopping;
 static struct {
     pthread_mutex_t lock;
@@ -232,6 +252,7 @@ static int camera_open(struct Camera *camera, const char *path, int scaled)
     unsigned width = scaled ? DEPTH_W : RAW_W;
     unsigned height = scaled ? DEPTH_H : RAW_H;
     camera->scaled = scaled;
+    camera->word_raw = 0;
     camera->height = height;
     camera->fd = open(path, O_RDWR | O_NONBLOCK);
     if (camera->fd < 0)
@@ -247,6 +268,11 @@ static int camera_open(struct Camera *camera, const char *path, int scaled)
         goto fail;
     }
 
+    if (!scaled) {
+        int mode = CSI_LVDS_MEM_WORD_LOW_ALIGN;
+        camera->word_raw = xioctl(camera->fd, RKCIF_CMD_SET_CSI_MEMORY_MODE, &mode) == 0;
+    }
+
     struct v4l2_format format = {0};
     format.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
     format.fmt.pix_mp.width = width;
@@ -260,7 +286,7 @@ static int camera_open(struct Camera *camera, const char *path, int scaled)
         format.fmt.pix_mp.pixelformat != V4L2_PIX_FMT_Y10 ||
         format.fmt.pix_mp.num_planes != 1 ||
         format.fmt.pix_mp.plane_fmt[0].bytesperline <
-            (scaled ? width * 2 : width * 5 / 4) ||
+            (scaled || camera->word_raw ? width * 2 : width * 5 / 4) ||
         format.fmt.pix_mp.plane_fmt[0].sizeimage <
             format.fmt.pix_mp.plane_fmt[0].bytesperline * height) {
         errno = EINVAL;
@@ -357,6 +383,41 @@ static void downsample_raw10(uint8_t *destination, const uint8_t *source,
         }
 }
 
+static void downsample_word_raw10(uint8_t *destination, const uint8_t *source,
+                                  unsigned stride)
+{
+    for (int y = 0; y < DEPTH_H; ++y) {
+        int first_row = (y & ~1) * 8 + (y & 1);
+        for (int x = 0; x < DEPTH_W; x += 2) {
+            unsigned even, odd;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+            uint16x8_t e = vdupq_n_u16(0), o = vdupq_n_u16(0);
+            for (int dy = 0; dy < 8; ++dy) {
+                const uint16_t *row = (const uint16_t *)(source + (first_row + dy * 2) * stride);
+                uint16x8x2_t samples = vld2q_u16(row + x * 8);
+                e = vaddq_u16(e, samples.val[0]);
+                o = vaddq_u16(o, samples.val[1]);
+            }
+            uint64x2_t sums_e = vpaddlq_u32(vpaddlq_u16(e));
+            uint64x2_t sums_o = vpaddlq_u32(vpaddlq_u16(o));
+            even = vgetq_lane_u64(sums_e, 0) + vgetq_lane_u64(sums_e, 1);
+            odd = vgetq_lane_u64(sums_o, 0) + vgetq_lane_u64(sums_o, 1);
+#else
+            even = odd = 0;
+            for (int dy = 0; dy < 8; ++dy) {
+                const uint16_t *row = (const uint16_t *)(source + (first_row + dy * 2) * stride) + x * 8;
+                for (int dx = 0; dx < 16; dx += 2) {
+                    even += row[dx];
+                    odd += row[dx + 1];
+                }
+            }
+#endif
+            destination[y * DEPTH_W + DEPTH_W - 1 - x] = even >> 8;
+            destination[y * DEPTH_W + DEPTH_W - 2 - x] = odd >> 8;
+        }
+    }
+}
+
 static int find_camera_nodes(char paths[2][32], int full_resolution)
 {
     const char *names[2] = {
@@ -440,6 +501,9 @@ static void capture_stop(struct Server *state)
     state->focus_bmp = NULL;
     state->capture = 0;
     state->frame = 0;
+    state->model_requested = 0;
+    state->model_frame_ms = 0;
+    state->alignment = (struct StereoAlignment){0};
     state->last_pair_ms = 0;
     state->ae_last_frame = 0;
     state->diagnostics.raw_fps[0] = state->diagnostics.raw_fps[1] = 0;
@@ -460,7 +524,6 @@ static int capture_start(struct Server *state)
         goto fail;
     if (state->focus_mode) {
         int index = state->focus_side ? RIGHT_CAMERA : LEFT_CAMERA;
-        rve_sad_close();
         state->focus_bmp = malloc(FOCUS_BMP_BYTES);
         if (!state->focus_bmp)
             goto fail;
@@ -525,17 +588,17 @@ static void exposure_gain_for_product(double product, int *exposure, int *gain)
     } else if (product <= AE_MOTION_EXPOSURE * 128.0) {
         *exposure = AE_MOTION_EXPOSURE;
         *gain = (int)(product / *exposure + 0.5);
-    } else if (product <= 3652.0 * 128.0) {
+    } else if (product <= CAMERA_MAX_EXPOSURE * 128.0) {
         *gain = 128;
         *exposure = (int)(product / *gain + 0.5);
     } else {
-        *exposure = 3652;
+        *exposure = CAMERA_MAX_EXPOSURE;
         *gain = (int)(product / *exposure + 0.5);
     }
     if (*exposure < 4)
         *exposure = 4;
-    if (*exposure > 3652)
-        *exposure = 3652;
+    if (*exposure > CAMERA_MAX_EXPOSURE)
+        *exposure = CAMERA_MAX_EXPOSURE;
     if (*gain < 16)
         *gain = 16;
     if (*gain > 248)
@@ -564,10 +627,17 @@ static void auto_exposure_update(struct Server *state)
     level = state->ae_level[0] < state->ae_level[1] ?
         state->ae_level[0] : state->ae_level[1];
 
-    /* The focus percentile tolerates small reflections; broad clipping still
-     * raises the metered level. Depth keeps its stricter highlight limit. */
-    if (!state->focus_mode && state->ae_clipped_percent > AE_CLIP_PERCENT) {
-        factor = 0.8;
+    // A doorway or lamp can clip while the rest of the stereo image is dark.
+    double shadow_weight = fmax(0, fmin(1, (AE_LOW - level) /
+                                         (double)(AE_LOW - SENSOR_BLACK_LEVEL)));
+    double clip_limit = AE_CLIP_PERCENT +
+                        shadow_weight * (AE_DARK_CLIP_PERCENT - AE_CLIP_PERCENT);
+    if (!state->focus_mode && state->ae_clipped_percent > 0) {
+        double headroom = clip_limit / state->ae_clipped_percent;
+        maximum_factor = fmax(minimum_factor, fmin(maximum_factor, headroom));
+    }
+    if (maximum_factor < 1) {
+        factor = maximum_factor;
     } else if (level < AE_LOW || level > AE_HIGH) {
         factor = (double)(AE_TARGET - SENSOR_BLACK_LEVEL) /
                  (level > SENSOR_BLACK_LEVEL ? level - SENSOR_BLACK_LEVEL : 1);
@@ -618,15 +688,13 @@ static void pair_if_ready(struct Server *state)
     a->fresh = b->fresh = 0;
     a->unpack_ms = b->unpack_ms = 0;
     int64_t now = monotonic_ms();
-    if (now - state->last_pair_ms < PROCESS_INTERVAL_MS)
-        return;
     int64_t process_start_us = monotonic_us();
     const struct Camera *left = &state->cameras[LEFT_CAMERA];
     const struct Camera *right = &state->cameras[RIGHT_CAMERA];
     memcpy(state->latest[0], left->image, PIXELS);
     memcpy(state->latest[1], right->image, PIXELS);
     int64_t depth_start_us = monotonic_us();
-    depth_compute(state->latest[0], state->latest[1], &state->calibration,
+    depth_compute(state->latest[0], state->latest[1], &state->calibration, &state->alignment,
                   state->depth_visual, state->depth_mm);
     timing_sample(&state->diagnostics.depth,
                   (monotonic_us() - depth_start_us) / 1000.0);
@@ -650,11 +718,18 @@ static void pair_if_ready(struct Server *state)
 /* Native packed RAW10 -> 8-bit BMP, without spatial downsampling. Only one
  * full-size buffer is allocated, and only while focus capture is active.
  * Reverse horizontal order here too, matching the depth inputs. */
-static void focus_unpack(struct Server *state, const uint8_t *source, unsigned stride)
+static void focus_unpack(struct Server *state, const uint8_t *source,
+                         unsigned stride, int word_raw)
 {
     for (unsigned y = 0; y < RAW_H; ++y) {
         const uint8_t *p = source + y * stride;
         uint8_t *row = state->focus_bmp + 1078 + (RAW_H - 1 - y) * RAW_W;
+        if (word_raw) {
+            const uint16_t *samples = (const uint16_t *)p;
+            for (unsigned x = 0; x < RAW_W; ++x)
+                row[RAW_W - 1 - x] = samples[x] >> 2;
+            continue;
+        }
         for (unsigned x = 0; x < RAW_W; x += 4, p += 5) {
             row[RAW_W - 1 - x] = (p[0] >> 2) | ((p[1] & 3U) << 6);
             row[RAW_W - 2 - x] = (p[1] >> 4) | ((p[2] & 15U) << 4);
@@ -669,6 +744,39 @@ static void focus_unpack(struct Server *state, const uint8_t *source, unsigned s
             state->latest[0][y * DEPTH_W + x] =
                 state->focus_bmp[1078 + (RAW_H - 1 - (y * 8 + 4)) * RAW_W + x * 8 + 4];
     memcpy(state->latest[1], state->latest[0], PIXELS);
+}
+
+static unsigned packed_pair(const uint8_t *group)
+{
+    return ((group[0] >> 2) | ((group[1] & 3U) << 6)) +
+           ((group[1] >> 4) | ((group[2] & 15U) << 4));
+}
+
+static void make_model_frame(struct Server *state, const struct Camera *camera,
+                             const uint8_t *raw)
+{
+    const uint8_t *palette = gray_bmp + 54;
+    uint8_t *output = model_frame + 8;
+    for (unsigned y = 0; y < MODEL_H; ++y) {
+        const uint8_t *top = raw + y * 4 * camera->stride;
+        const uint8_t *bottom = top + camera->stride;
+        for (unsigned x = 0; x < MODEL_W; ++x) {
+            unsigned value;
+            if (camera->word_raw) {
+                const uint16_t *a = (const uint16_t *)top + x * 4;
+                const uint16_t *b = (const uint16_t *)bottom + x * 4;
+                value = (a[0] + a[1] + b[0] + b[1]) >> 4;
+            } else {
+                value = (packed_pair(top + x * 5) + packed_pair(bottom + x * 5)) >> 2;
+            }
+            output[y * MODEL_W + MODEL_W - 1 - x] = palette[4 * (value & 255)];
+        }
+    }
+    put32(model_frame, ++state->model_frame_id);
+    put16(model_frame + 4, MODEL_W);
+    put16(model_frame + 6, MODEL_H);
+    state->model_requested = 0;
+    state->model_frame_ms = monotonic_ms();
 }
 
 static void camera_drain(struct Server *state, int index)
@@ -717,9 +825,8 @@ static void camera_drain(struct Server *state, int index)
             return;
         }
         camera->last_frame_ms = monotonic_ms();
-        int interval = state->focus_mode ? FOCUS_INTERVAL_MS : PROCESS_INTERVAL_MS;
-        if (state->last_pair_ms &&
-            monotonic_ms() - state->last_pair_ms < interval) {
+        if (state->focus_mode && state->last_pair_ms &&
+            monotonic_ms() - state->last_pair_ms < FOCUS_INTERVAL_MS) {
             state->diagnostics.skipped_frames[index]++;
             if (camera_queue(camera, buffer.index) < 0) {
                 snprintf(state->error, sizeof(state->error),
@@ -732,13 +839,20 @@ static void camera_drain(struct Server *state, int index)
         int64_t unpack_start_us = monotonic_us();
         camera->last_frame_ms = monotonic_ms();
         if (state->focus_mode)
-            focus_unpack(state, camera->buffers[buffer.index].data, camera->stride);
+            focus_unpack(state, camera->buffers[buffer.index].data,
+                         camera->stride, camera->word_raw);
         else if (camera->scaled)
             unpack_raw10(camera->image, camera->buffers[buffer.index].data,
                          camera->stride);
+        else if (camera->word_raw)
+            downsample_word_raw10(camera->image, camera->buffers[buffer.index].data,
+                                  camera->stride);
         else
             downsample_raw10(camera->image, camera->buffers[buffer.index].data,
                              camera->stride);
+        if (index == LEFT_CAMERA && !state->focus_mode && state->model_requested &&
+            camera->last_frame_ms - state->model_frame_ms >= MODEL_INTERVAL_MS)
+            make_model_frame(state, camera, camera->buffers[buffer.index].data);
         double unpack_ms = (monotonic_us() - unpack_start_us) / 1000.0;
         timing_sample(&state->diagnostics.unpack[index], unpack_ms);
         state->diagnostics.decoded_frames[index]++;
@@ -957,11 +1071,24 @@ static void init_bmp(uint8_t *out, unsigned width, unsigned height, int depth_pa
 
 static const uint8_t *make_bmp(const uint8_t *image, int depth_palette)
 {
-    init_bmp(bmp, DEPTH_W, DEPTH_H, depth_palette);
+    uint8_t *bmp = depth_palette ? color_bmp : gray_bmp;
     for (int y = 0; y < DEPTH_H; ++y)
         memcpy(bmp + 1078 + y * DEPTH_W,
                image + (DEPTH_H - 1 - y) * DEPTH_W, DEPTH_W);
     return bmp;
+}
+
+static void make_preview(const struct Server *state)
+{
+    /* Little-endian frame ID, width, height, two BMP palettes, then
+     * contiguous top-down left, right and depth planes from one pair. */
+    put32(preview, (uint32_t)state->frame);
+    put16(preview + 4, DEPTH_W);
+    put16(preview + 6, DEPTH_H);
+    memcpy(preview + 8, gray_bmp + 54, 1024);
+    memcpy(preview + 8 + 1024, color_bmp + 54, 1024);
+    memcpy(preview + PREVIEW_HEADER_BYTES, state->latest, 2 * PIXELS);
+    memcpy(preview + PREVIEW_HEADER_BYTES + 2 * PIXELS, state->depth_visual, PIXELS);
 }
 
 static const uint8_t *make_depth_pgm(const struct Server *state, size_t *length)
@@ -977,7 +1104,7 @@ static const uint8_t *make_depth_pgm(const struct Server *state, size_t *length)
     return depth_pgm;
 }
 
-static char index_page[49152];
+static char *index_page;
 static size_t index_length;
 
 static int load_index(void)
@@ -985,10 +1112,23 @@ static int load_index(void)
     FILE *input = fopen(INDEX_FILE, "rb");
     if (!input)
         return -1;
-    index_length = fread(index_page, 1, sizeof(index_page), input);
-    int result = ferror(input) || !feof(input) || !index_length;
+    struct stat info;
+    if (fstat(fileno(input), &info) < 0 || info.st_size <= 0 ||
+        info.st_size > 128 * 1024) {
+        fclose(input);
+        return -1;
+    }
+    size_t length = (size_t)info.st_size;
+    char *page = malloc(length);
+    int result = !page || fread(page, 1, length, input) != length;
     fclose(input);
-    return result ? -1 : 0;
+    if (result) {
+        free(page);
+        return -1;
+    }
+    index_page = page;
+    index_length = length;
+    return 0;
 }
 
 static int form_value(const struct HttpRequest *request, const char *key,
@@ -1077,6 +1217,7 @@ static void status_response(const struct Server *state, struct HttpResponse *res
 {
     double accel[3];
     char accel_json[160];
+    char alignment_json[16] = "null";
     char metric_json[11][32];
     int left = LEFT_CAMERA;
     int right = RIGHT_CAMERA;
@@ -1086,6 +1227,8 @@ static void status_response(const struct Server *state, struct HttpResponse *res
                  accel[0], accel[1], accel[2]);
     else
         snprintf(accel_json, sizeof(accel_json), "null");
+    if (state->alignment.valid && !state->calibration.valid)
+        snprintf(alignment_json, sizeof(alignment_json), "%d", state->alignment.vertical_px);
     int length = snprintf(json, sizeof(json),
         "{\"capture\":%s,\"frame\":%" PRIu64 ",\"pair_delta_ms\":%.3f,"
         "\"mode\":\"%s\",\"focus_camera\":\"%s\","
@@ -1093,7 +1236,7 @@ static void status_response(const struct Server *state, struct HttpResponse *res
         "\"ae_level_left\":%d,\"ae_level_right\":%d,"
         "\"ae_clipped_percent\":%.3f,\"swapped\":true,"
         "\"calibrated\":%s,\"offset_px\":%.5f,"
-        "\"scale_px_mm\":%.5f,\"vertical_px\":%.5f,"
+        "\"scale_px_mm\":%.5f,\"vertical_px\":%.5f,\"auto_vertical_px\":%s,"
         "\"accel\":%s,\"diagnostics\":{"
         "\"depth_backend\":\"%s\",\"sad_ms\":%.3f,\"sad_passes\":%u,"
         "\"capture_backend\":\"%s\","
@@ -1119,10 +1262,12 @@ static void status_response(const struct Server *state, struct HttpResponse *res
         state->ae_level[0], state->ae_level[1], state->ae_clipped_percent,
         state->calibration.valid ? "true" : "false",
         state->calibration.offset_px, state->calibration.scale_px_mm,
-        state->calibration.vertical_px, accel_json,
-        state->focus_mode ? "Paused for focus" : rve_sad_status(),
-        state->focus_mode ? 0 : rve_sad_milliseconds(), state->focus_mode ? 0 : rve_sad_passes(),
-        state->focus_mode ? "single camera, native RAW10" : "left CPU /8, right CIF /8",
+        state->calibration.vertical_px, alignment_json, accel_json,
+        state->focus_mode ? "Paused for focus" : "Packed SAD (40x25 depth grid)",
+        state->focus_mode ? 0 : stereo_sad_milliseconds(),
+        state->focus_mode ? 0 : stereo_sad_disparities(),
+        state->focus_mode ? "single camera, native RAW10" :
+        state->cameras[left].word_raw ? "left word RAW10 /8, right CIF /8" : "left CPU /8, right CIF /8",
         RAW_W, RAW_H, state->focus_mode ? RAW_W : DEPTH_W,
         state->focus_mode ? RAW_H : DEPTH_H,
         diagnostic_number(metric_json[0], sizeof(metric_json[0]),
@@ -1219,7 +1364,7 @@ static void handle_post(const struct HttpRequest *request,
         if (form_int(request, "exposure", &exposure) < 0 ||
             form_int(request, "gain", &gain) < 0 ||
             form_int(request, "auto_exposure", &auto_exposure) < 0 ||
-            exposure < 4 || exposure > 3652 || gain < 16 || gain > 248 ||
+            exposure < 4 || exposure > CAMERA_MAX_EXPOSURE || gain < 16 || gain > 248 ||
             (auto_exposure != 0 && auto_exposure != 1)) {
             respond_json(response, 400,
                          "invalid exposure, gain, or auto exposure");
@@ -1292,7 +1437,7 @@ static void handle_post(const struct HttpRequest *request,
             return;
         }
         if (state->frame && !state->focus_mode)
-            depth_compute(state->latest[0], state->latest[1], &state->calibration,
+            depth_compute(state->latest[0], state->latest[1], &state->calibration, &state->alignment,
                           state->depth_visual, state->depth_mm);
         respond_ok(response);
         return;
@@ -1312,6 +1457,27 @@ static void handle_get(const struct HttpRequest *request,
     if (!strcmp(path, "/api/status")) {
         state->http_request_kind = HTTP_REQUEST_STATUS;
         status_response(state, response);
+        return;
+    }
+    if (!strcmp(path, "/api/preview")) {
+        if (!state->capture || state->focus_mode || !state->frame) {
+            respond_json(response, 409, "stereo preview is unavailable");
+            return;
+        }
+        make_preview(state);
+        state->http_request_kind = HTTP_REQUEST_IMAGE;
+        respond(response, 200, "application/octet-stream", preview, sizeof(preview));
+        return;
+    }
+    if (!strcmp(path, "/api/model-frame")) {
+        if (state->capture && !state->focus_mode)
+            state->model_requested = 1;
+        if (!state->model_frame_ms) {
+            respond_json(response, 409, "waiting for a model frame");
+            return;
+        }
+        state->http_request_kind = HTTP_REQUEST_IMAGE;
+        respond(response, 200, "application/octet-stream", model_frame, sizeof(model_frame));
         return;
     }
     if (!strcmp(path, "/api/focus.bmp")) {
@@ -1439,7 +1605,6 @@ static int serve(const char *bind_address)
         }
     }
     capture_stop(&server);
-    rve_sad_close();
     close(listener);
     return 0;
 }
@@ -1479,6 +1644,8 @@ int main(int argc, char **argv)
     server.exposure = 3000;
     server.gain = 128;
     server.auto_exposure = 1;
+    init_bmp(gray_bmp, DEPTH_W, DEPTH_H, 0);
+    init_bmp(color_bmp, DEPTH_W, DEPTH_H, 1);
     load_calibration(&server);
     find_accelerometer(&server);
     if (load_index() < 0) {
@@ -1507,5 +1674,6 @@ int main(int argc, char **argv)
         pthread_mutex_unlock(&accelerometer.lock);
         pthread_join(accelerometer.thread, NULL);
     }
+    free(index_page);
     return result;
 }

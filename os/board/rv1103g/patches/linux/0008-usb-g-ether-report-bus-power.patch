@@ -1,0 +1,25 @@
+From: 4reel <dev@4reel.local>
+Subject: [PATCH] usb: g_ether: report board VBUS power consumption
+
+The RV1103 board powers the regulator directly from USB VBUS. Leave
+the Ethernet configurations bus-powered so the composite driver
+advertises the configured USB current budget.
+
+--- a/drivers/usb/gadget/legacy/ether.c
++++ b/drivers/usb/gadget/legacy/ether.c
+@@ -231,7 +231,6 @@
+ 	.label			= "RNDIS",
+ 	.bConfigurationValue	= 2,
+ 	/* .iConfiguration = DYNAMIC */
+-	.bmAttributes		= USB_CONFIG_ATT_SELFPOWER,
+ };
+ 
+ /*-------------------------------------------------------------------------*/
+@@ -296,7 +295,6 @@
+ 	/* .label = f(hardware) */
+ 	.bConfigurationValue	= 1,
+ 	/* .iConfiguration = DYNAMIC */
+-	.bmAttributes		= USB_CONFIG_ATT_SELFPOWER,
+ };
+ 
+ /*-------------------------------------------------------------------------*/

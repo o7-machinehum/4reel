@@ -1,3 +1,4 @@
 source "$BR2_EXTERNAL_FOURREEL_PATH/package/rockchip-rve/Config.in"
+source "$BR2_EXTERNAL_FOURREEL_PATH/package/fourreel-yolo/Config.in"
 source "$BR2_EXTERNAL_FOURREEL_PATH/package/fourreel-web/Config.in"
 source "$BR2_EXTERNAL_FOURREEL_PATH/package/c2kitc/Config.in"
