@@ -1,0 +1,233 @@
+Subject: [PATCH] rockchip: install Rookit Labs SD updates before starting Linux
+
+Stage the SD image beyond the active root partition and remember its
+digest in the last sector so a failed whole-card write can resume from NOR.
+
+diff --git a/board/luckfox/pico/Makefile b/board/luckfox/pico/Makefile
+--- a/board/luckfox/pico/Makefile
++++ b/board/luckfox/pico/Makefile
+@@ -4,3 +4,7 @@
+ #
+ 
+ obj-y	+= pico.o
++
++ifeq ($(CONFIG_XPL_BUILD),)
++obj-y	+= rkl_ota.o
++endif
+diff --git a/board/luckfox/pico/rkl_ota.c b/board/luckfox/pico/rkl_ota.c
+new file mode 100644
+--- /dev/null
++++ b/board/luckfox/pico/rkl_ota.c
+@@ -0,0 +1,212 @@
++// SPDX-License-Identifier: GPL-2.0+
++#include <blk.h>
++#include <command.h>
++#include <env.h>
++#include <fs.h>
++#include <memalign.h>
++#include <part.h>
++#include <asm/io.h>
++#include <asm/arch-rockchip/bootrom.h>
++#include <asm/unaligned.h>
++#include <u-boot/sha256.h>
++
++#define SECTOR_SIZE 512
++#define CHUNK_SECTORS 512
++#define SPL_SECTOR 64
++#define ROOT_START (48 * 1024 * 1024 / SECTOR_SIZE)
++#define ROOT_SECTORS (512 * 1024 * 1024 / SECTOR_SIZE)
++#define DISK_SIGNATURE 0x4f544134
++#define UPDATE_FILE "/boot/sdcard.img"
++#define UPDATE_MAGIC "RKLOTA01"
++
++struct ota_marker {
++	char magic[8];
++	__le32 sectors;
++	u8 digest[SHA256_SUM_LEN];
++};
++
++static int read_upload(void *buf, lbaint_t offset, lbaint_t count)
++{
++	loff_t actual;
++	loff_t bytes = (loff_t)count * SECTOR_SIZE;
++
++	return fs_set_blk_dev("mmc", "0:1", FS_TYPE_EXT) ||
++		fs_read(UPDATE_FILE, (ulong)buf, (loff_t)offset * SECTOR_SIZE,
++			bytes, &actual) || actual != bytes;
++}
++
++static bool valid_image(const u8 *mbr, u32 sectors)
++{
++	const u8 *partition = mbr + 446;
++	const u8 *superblock = mbr + SECTOR_SIZE;
++	const u8 *ipl = mbr + 2 * SECTOR_SIZE;
++
++	return sectors > ROOT_START + 3 && sectors <= ROOT_START + ROOT_SECTORS &&
++		get_unaligned_le32(mbr + 440) == DISK_SIGNATURE &&
++		get_unaligned_le16(mbr + 510) == 0xaa55 &&
++		partition[4] == 0x83 &&
++		get_unaligned_le32(partition + 8) == ROOT_START &&
++		get_unaligned_le32(partition + 12) == ROOT_SECTORS &&
++		!memchr_inv(partition + 16, 0, 48) &&
++		get_unaligned_le16(superblock + 56) == 0xef53 &&
++		!memcmp(ipl, "RKNS", 4);
++}
++
++static int hash_blocks(struct blk_desc *dev, void *buf, lbaint_t start,
++		       u32 sectors, u8 digest[SHA256_SUM_LEN])
++{
++	sha256_context hash;
++	u32 offset, count;
++
++	sha256_starts(&hash);
++	for (offset = 0; offset < sectors; offset += count) {
++		count = min_t(u32, CHUNK_SECTORS, sectors - offset);
++		if (blk_dread(dev, start + offset, count, buf) != count)
++			return -EIO;
++		sha256_update(&hash, buf, count * SECTOR_SIZE);
++	}
++	sha256_finish(&hash, digest);
++	return 0;
++}
++
++static int stage_upload(struct blk_desc *dev, void *buf, lbaint_t start,
++			u32 sectors, u8 digest[SHA256_SUM_LEN])
++{
++	sha256_context hash;
++	u32 offset, count;
++
++	sha256_starts(&hash);
++	for (offset = 0; offset < sectors; offset += count) {
++		count = min_t(u32, CHUNK_SECTORS, sectors - offset);
++		if (read_upload(buf, offset, count))
++			return -EIO;
++		sha256_update(&hash, buf, count * SECTOR_SIZE);
++		if (blk_dwrite(dev, start + offset, count, buf) != count)
++			return -EIO;
++	}
++	sha256_finish(&hash, digest);
++	return 0;
++}
++
++static int do_rkl_ota(struct cmd_tbl *cmdtp, int flag, int argc,
++			 char *const argv[])
++{
++	ALLOC_CACHE_ALIGN_BUFFER(u8, sector, SECTOR_SIZE);
++	struct blk_desc *dev = blk_get_devnum_by_uclass_id(UCLASS_MMC, 0);
++	struct disk_partition current;
++	struct ota_marker marker;
++	u8 digest[SHA256_SUM_LEN];
++	bool resume;
++	lbaint_t last, start;
++	loff_t bytes;
++	u32 sectors, offset, count;
++	u8 *buf;
++	int ret = CMD_RET_FAILURE;
++
++	/* Keep the NOR recovery path available while rewriting the SD loader. */
++	if (readl(BROM_BOOTSOURCE_ID_ADDR) != BROM_BOOTSOURCE_SPINOR)
++		return CMD_RET_SUCCESS;
++	env_set("rkl_ota_bootargs", "rkl.ota=sdcard");
++	if (!dev || dev->blksz != SECTOR_SIZE || dev->lba <= ROOT_START + ROOT_SECTORS)
++		return CMD_RET_FAILURE;
++
++	last = dev->lba - 1;
++	if (blk_dread(dev, last, 1, sector) != 1)
++		return CMD_RET_FAILURE;
++	memcpy(&marker, sector, sizeof(marker));
++	resume = !memcmp(marker.magic, UPDATE_MAGIC, sizeof(marker.magic));
++
++	if (resume) {
++		sectors = le32_to_cpu(marker.sectors);
++	} else {
++		if (fs_set_blk_dev("mmc", "0:1", FS_TYPE_EXT))
++			return CMD_RET_FAILURE;
++		if (!fs_exists(UPDATE_FILE))
++			return CMD_RET_SUCCESS;
++		if (fs_set_blk_dev("mmc", "0:1", FS_TYPE_EXT) ||
++		    fs_size(UPDATE_FILE, &bytes) || bytes <= 0 ||
++		    bytes % SECTOR_SIZE ||
++		    bytes > (loff_t)(ROOT_START + ROOT_SECTORS) * SECTOR_SIZE)
++			return CMD_RET_FAILURE;
++		sectors = bytes / SECTOR_SIZE;
++	}
++
++	if (sectors <= ROOT_START + 3 || sectors > ROOT_START + ROOT_SECTORS ||
++	    sectors > last || last - sectors < ROOT_START + ROOT_SECTORS) {
++		puts("OTA: not enough space outside the root partition\n");
++		return CMD_RET_FAILURE;
++	}
++	start = last - sectors;
++
++	if (!resume && (part_get_info(dev, 1, &current) ||
++			current.start != ROOT_START || current.size != ROOT_SECTORS))
++		return CMD_RET_FAILURE;
++
++	buf = memalign(ARCH_DMA_MINALIGN, CHUNK_SECTORS * SECTOR_SIZE);
++	if (!buf)
++		return CMD_RET_FAILURE;
++
++	if (resume) {
++		if (blk_dread(dev, start, 1, buf) != 1 ||
++		    blk_dread(dev, start + ROOT_START + 2, 1, buf + SECTOR_SIZE) != 1 ||
++		    blk_dread(dev, start + SPL_SECTOR, 1, buf + 2 * SECTOR_SIZE) != 1)
++			goto out;
++	} else if (read_upload(buf, 0, 1) ||
++		   read_upload(buf + SECTOR_SIZE, ROOT_START + 2, 1) ||
++		   read_upload(buf + 2 * SECTOR_SIZE, SPL_SECTOR, 1)) {
++		goto out;
++	}
++
++	if (!valid_image(buf, sectors)) {
++		puts("OTA: invalid sdcard.img layout\n");
++		goto out;
++	}
++
++	if (!resume) {
++		puts("OTA: staging image at the end of the SD card\n");
++		if (stage_upload(dev, buf, start, sectors, marker.digest))
++			goto out;
++	}
++	if (hash_blocks(dev, buf, start, sectors, digest) ||
++	    memcmp(digest, marker.digest, sizeof(digest))) {
++		puts("OTA: staged image verification failed\n");
++		goto out;
++	}
++	if (!resume) {
++		memcpy(marker.magic, UPDATE_MAGIC, sizeof(marker.magic));
++		marker.sectors = cpu_to_le32(sectors);
++		memset(sector, 0, sizeof(sector));
++		memcpy(sector, &marker, sizeof(marker));
++		if (blk_dwrite(dev, last, 1, sector) != 1)
++			goto out;
++		resume = true;
++	}
++
++	puts("OTA: writing the SD card image\n");
++	for (offset = 1; offset < sectors; offset += count) {
++		count = min_t(u32, CHUNK_SECTORS, sectors - offset);
++		if (blk_dread(dev, start + offset, count, buf) != count ||
++		    blk_dwrite(dev, offset, count, buf) != count)
++			goto out;
++	}
++
++	/* Write the partition table last. A retry uses the staged image in raw sectors. */
++	if (blk_dread(dev, start, 1, buf) != 1 || blk_dwrite(dev, 0, 1, buf) != 1 ||
++	    hash_blocks(dev, buf, 0, sectors, digest) ||
++	    memcmp(digest, marker.digest, sizeof(digest)))
++		goto out;
++
++	memset(sector, 0, sizeof(sector));
++	if (blk_dwrite(dev, last, 1, sector) != 1)
++		goto out;
++	part_init(dev);
++	puts("OTA: SD write verified\n");
++	ret = CMD_RET_SUCCESS;
++out:
++	if (ret)
++		puts("OTA: update failed\n");
++	free(buf);
++	return resume ? ret : CMD_RET_SUCCESS;
++}
++
++U_BOOT_CMD(rkl_ota, 1, 0, do_rkl_ota, "install a pending Rookit Labs SD update", "");

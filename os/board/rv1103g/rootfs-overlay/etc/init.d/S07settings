@@ -1,0 +1,31 @@
+#!/bin/sh
+# Grow the SD root filesystem and load persistent settings from SPI NOR.
+# The /config partition survives SD image updates.
+set -eu
+
+[ "${1-}" = start ] || exit 0
+resize2fs /dev/mmcblk0p1 >/dev/null 2>&1 || logger -t settings "Could not grow the SD root filesystem."
+
+[ "$(cat /sys/class/mtd/mtd1/name)" = settings ]
+mount -t jffs2 -o nodev,nosuid,noexec /dev/mtdblock1 /config
+chmod 0700 /config
+umask 077
+
+if [ ! -e /config/c2kitc.toml ] && [ -f /usr/share/c2kitc/c2kitc.toml ]; then
+	cp /usr/share/c2kitc/c2kitc.toml /config/c2kitc.toml.new
+	mv /config/c2kitc.toml.new /config/c2kitc.toml
+fi
+
+if [ -f /config/root-password ]; then
+	shadow=$(mktemp /etc/shadow.XXXXXX)
+	trap 'rm -f "$shadow"' EXIT
+	awk -F: 'BEGIN { OFS = FS; getline hash < "/config/root-password" }
+		$1 == "root" { $2 = hash }
+		{ print }' /etc/shadow > "$shadow"
+	mv "$shadow" /etc/shadow
+fi
+
+if [ ! -e /config/4reel-web.calibration ] && [ -f /etc/4reel-web.calibration ]; then
+	cp /etc/4reel-web.calibration /config/4reel-web.calibration.new
+	mv /config/4reel-web.calibration.new /config/4reel-web.calibration
+fi
