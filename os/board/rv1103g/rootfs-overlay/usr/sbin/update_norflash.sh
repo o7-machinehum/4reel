@@ -17,7 +17,6 @@ case "$#:${1-}" in
 	*) fail "Usage: update_norflash.sh [--first-boot]" 2 ;;
 esac
 
-mountpoint -q /boot || fail "The SD card boot partition must be mounted at /boot."
 exec 9</boot
 flock -n 9 || fail "Could not lock /boot for the NOR update."
 
@@ -30,8 +29,9 @@ fi
 
 size=$(wc -c < "$image") || fail "Could not read the size of $image."
 type=$(cat /sys/class/mtd/mtd0/type) || fail "Could not read the flash type."
+name=$(cat /sys/class/mtd/mtd0/name) || fail "Could not read the flash name."
 capacity=$(cat /sys/class/mtd/mtd0/size) || fail "Could not read the flash size."
-if [ "$type" != nor ] || [ "$size" -le 4096 ] || [ "$size" -gt "$capacity" ]; then
+if [ "$type" != nor ] || [ "$name" != nor-boot ] || [ "$size" -ne "$capacity" ]; then
 	fail "NOR flash or image size check failed."
 fi
 

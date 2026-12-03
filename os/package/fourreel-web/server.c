@@ -15,6 +15,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -33,7 +34,8 @@
 /* Fixed physical labels: the former "Swap cameras" enabled mapping. */
 #define LEFT_CAMERA 1
 #define RIGHT_CAMERA 0
-#define CALIBRATION_FILE "/etc/4reel-web.calibration"
+#define SETTINGS_DIR "/config"
+#define CALIBRATION_FILE SETTINGS_DIR "/4reel-web.calibration"
 #define INDEX_FILE "/usr/share/4reel-web/index.html"
 #define SENSOR_BLACK_LEVEL 16
 #define AE_TARGET 128
@@ -770,6 +772,11 @@ static void camera_drain(struct Server *state, int index)
 
 static int save_calibration(const struct Server *state)
 {
+    struct stat settings, root;
+    if (stat(SETTINGS_DIR, &settings) < 0 || stat("/", &root) < 0 ||
+        settings.st_dev == root.st_dev)
+        return -1;
+
     const char *temporary = CALIBRATION_FILE ".tmp";
     FILE *output = fopen(temporary, "w");
     if (!output)
@@ -1381,12 +1388,12 @@ static void handle_request(const HttpRequest *request, HttpResponse *response,
 
 static int serve(const char *bind_address)
 {
-    int listener = http_listen(bind_address, 8080);
+    int listener = http_listen(bind_address, 80);
     if (listener < 0) {
         perror("listen");
         return 1;
     }
-    fprintf(stderr, "4reel-web listening on http://%s:8080/\n", bind_address);
+    fprintf(stderr, "4reel-web listening on http://%s/\n", bind_address);
     while (!stopping) {
         struct pollfd fds[3] = {{0}};
         nfds_t count = 1;

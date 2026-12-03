@@ -301,6 +301,22 @@
 		compatible = "jedec,spi-nor";
 		reg = <0>;
 		spi-max-frequency = <25000000>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "nor-boot";
+				reg = <0x0 0x100000>;
+			};
+
+			partition@100000 {
+				label = "settings";
+				reg = <0x100000 0xf00000>;
+			};
+		};
 	};
 };
 

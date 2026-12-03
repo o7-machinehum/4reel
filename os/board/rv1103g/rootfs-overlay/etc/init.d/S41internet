@@ -1,0 +1,16 @@
+#!/bin/sh
+# Start the BusyBox DHCP client (udhcpc) on eth0 and sync the clock for TLS.
+
+case "${1-}" in
+	start)
+		if [ -d /sys/class/net/eth0 ]; then
+			ip link set eth0 up
+			start-stop-daemon -S -b -m -p /run/4reel-dhcp.pid -x /bin/busybox -- udhcpc -f -i eth0
+		fi
+		start-stop-daemon -S -b -m -p /run/4reel-ntp.pid -x /bin/busybox -- ntpd -n -p pool.ntp.org
+		;;
+	stop)
+		start-stop-daemon -K -p /run/4reel-ntp.pid -x /bin/busybox
+		[ ! -f /run/4reel-dhcp.pid ] || start-stop-daemon -K -p /run/4reel-dhcp.pid -x /bin/busybox
+		;;
+esac
