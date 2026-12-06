@@ -5,8 +5,8 @@
 #include "rv1103.dtsi"
 
 / {
-	model = "4reel RV1103G1";
-	compatible = "machinehum,4reel-rv1103g1", "rockchip,rv1103";
+	model = "4reel rv1103g1";
+	compatible = "rookitlabs,4reel-rv1103g1", "rockchip,rv1103";
 
 	aliases {
 		mmc0 = &sdmmc;
