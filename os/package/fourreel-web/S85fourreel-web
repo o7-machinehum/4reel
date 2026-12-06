@@ -5,8 +5,9 @@ PIDFILE=/var/run/4reel-web.pid
 
 case "$1" in
 	start)
+		# Listen on every interface: USB (192.168.77.1) and the DHCP address on eth0.
 		printf 'Starting 4reel web dashboard: '
-		start-stop-daemon -S -q -b -m -p "$PIDFILE" -x "$DAEMON" -- --bind 192.168.77.1
+		start-stop-daemon -S -q -b -m -p "$PIDFILE" -x "$DAEMON" -- --bind 0.0.0.0
 		[ $? = 0 ] && echo OK || { echo FAIL; exit 1; }
 		;;
 	stop)
