@@ -3,7 +3,8 @@
 
 #include <dlfcn.h>
 #include <math.h>
-#include <signal.h>
+#include <errno.h>
+#include <sys/socket.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -53,7 +54,7 @@ static bool bind_tensor(struct Model *model, rknn_tensor_attr *attr, rknn_tensor
     return *mem && model->api.set_io_mem(model->ctx, *mem, attr) == RKNN_SUCC;
 }
 
-static bool load_model(struct Model *model, const char *path, uint32_t size)
+static bool load_model(struct Model *model)
 {
     void *lib = dlopen("/usr/lib/4reel-yolo/librknnmrt.so", RTLD_NOW);
     if (!lib) {
@@ -73,7 +74,7 @@ static bool load_model(struct Model *model, const char *path, uint32_t size)
     LOAD(run);
 #undef LOAD
 
-    int result = model->api.init(&model->ctx, (void *)path, 0,
+    int result = model->api.init(&model->ctx, "/usr/share/4reel-yolo/yolov5n-320.rknn", 0,
                                  RKNN_FLAG_DISABLE_PROC_HIGH_PRIORITY, NULL);
     if (result != RKNN_SUCC) {
         fprintf(stderr, "RKNN model initialization failed (%d)\n", result);
@@ -87,7 +88,7 @@ static bool load_model(struct Model *model, const char *path, uint32_t size)
         return false;
     if (model->api.query(model->ctx, RKNN_QUERY_NATIVE_INPUT_ATTR, input, sizeof(*input)) != RKNN_SUCC ||
         input->n_dims != 4 || input->fmt != RKNN_TENSOR_NHWC ||
-        input->dims[0] != 1 || input->dims[1] != size || input->dims[2] != size || input->dims[3] != 3) {
+        input->dims[0] != 1 || input->dims[1] != FRAME_W || input->dims[2] != FRAME_W || input->dims[3] != 3) {
         fprintf(stderr, "RKNN input dimensions %u,%u,%u,%u, format %d\n",
                 input->dims[0], input->dims[1], input->dims[2], input->dims[3], input->fmt);
         return false;
@@ -121,17 +122,16 @@ static bool load_model(struct Model *model, const char *path, uint32_t size)
 static void prepare_input(const struct Model *model, const uint8_t *frame)
 {
     // Letterbox the grayscale frame and replicate it across RGB.
-    const unsigned int width = model->input.dims[2];
+    const unsigned int width = FRAME_W;
     const unsigned int pitch = model->input.w_stride ? model->input.w_stride : width;
-    const unsigned int scale = width / FRAME_W;
-    const unsigned int height = FRAME_H * scale;
+    const unsigned int height = FRAME_H;
     const unsigned int padding = (width - height) / 2;
     uint8_t *pixels = model->input_mem->virt_addr;
     memset(pixels, 114, model->input.size_with_stride);
     for (unsigned int y = 0; y < height; ++y) {
         uint8_t *row = pixels + (y + padding) * pitch * 3;
         for (unsigned int x = 0; x < width; ++x) {
-            uint8_t value = frame[(y / scale) * FRAME_W + x / scale];
+            uint8_t value = frame[y * FRAME_W + x];
             row[3 * x] = value;
             row[3 * x + 1] = value;
             row[3 * x + 2] = value;
@@ -146,8 +146,8 @@ static float clamp(float value)
 
 static size_t decode(const struct Model *model, struct Box *boxes)
 {
-    const unsigned int width = model->input.dims[2];
-    const unsigned int height = FRAME_H * (width / FRAME_W);
+    const unsigned int width = FRAME_W;
+    const unsigned int height = FRAME_H;
     const unsigned int padding = (width - height) / 2;
     size_t length = 0;
     size_t weakest = 0;
@@ -213,10 +213,11 @@ static float overlap(const struct Box *a, const struct Box *b)
     return w * h / (area_a + area_b - w * h);
 }
 
-static bool print_detections(FILE *out, struct Box *boxes, size_t length)
+static size_t encode_detections(char *json, size_t capacity, struct Box *boxes, size_t length)
 {
     qsort(boxes, length, sizeof(*boxes), score_order);
-    fputc('[', out);
+    json[0] = '[';
+    size_t used = 1;
     unsigned int emitted = 0;
     for (size_t i = 0; i < length && emitted < MAX_DETECTIONS; ++i) {
         const struct Box *box = &boxes[i];
@@ -228,16 +229,19 @@ static bool print_detections(FILE *out, struct Box *boxes, size_t length)
         int bottom = lroundf(box->bottom * 1000);
         if (left >= right || top >= bottom)
             continue;
-        fprintf(out, "%s{\"class_id\":%d,\"confidence\":%d,\"bounds\":[%d,%d,%d,%d]}",
+        int written = snprintf(json + used, capacity - used, "%s{\"class_id\":%d,\"confidence\":%d,\"bounds\":[%d,%d,%d,%d]}",
                 emitted ? "," : "", box->class_id, (int)lroundf(box->score * 1000),
                 left, top, right, bottom);
+        if (written < 0 || (size_t)written >= capacity - used)
+            return 0;
+        used += written;
         ++emitted;
         for (size_t j = i + 1; j < length; ++j)
             if (box->class_id == boxes[j].class_id && overlap(box, &boxes[j]) > 0.45f)
                 boxes[j].score = 0;
     }
-    fputs("]\n", out);
-    return fflush(out) == 0;
+    json[used++] = ']';
+    return used;
 }
 
 static void close_model(struct Model *model)
@@ -254,28 +258,30 @@ static void close_model(struct Model *model)
 
 int main(int argc, char **argv)
 {
-    bool detail = argc == 2 && strcmp(argv[1], "--detail") == 0;
-    if (argc > 2 || (argc == 2 && !detail))
+    (void)argv;
+    if (argc != 1)
         return 2;
-    const char *path = detail ? "/usr/share/4reel-yolo/yolov5.rknn" :
-                                "/usr/share/4reel-yolo/yolov5n-320.rknn";
-
-    // Reserve the pipe for results. The vendor runtime prints diagnostics to stdout.
-    FILE *out = fdopen(dup(STDOUT_FILENO), "w");
-    if (!out || dup2(STDERR_FILENO, STDOUT_FILENO) < 0)
-        return 1;
-    signal(SIGPIPE, SIG_IGN);
     struct Model model = {0};
-    if (!load_model(&model, path, detail ? 640 : 320)) {
-        fprintf(stderr, "Could not load the RV1103 YOLOv5 model.\n");
+    if (!load_model(&model)) {
+        fprintf(stderr, "Could not load YOLOv5 Nano.\n");
         close_model(&model);
         return 1;
     }
 
     uint8_t frame[FRAME_W * FRAME_H];
     struct Box boxes[CANDIDATES];
+    char json[2048];
     int status = 0;
-    while (fread(frame, 1, sizeof(frame), stdin) == sizeof(frame)) {
+    for (;;) {
+        ssize_t count = recv(STDIN_FILENO, frame, sizeof(frame), MSG_TRUNC);
+        if (count < 0 && errno == EINTR)
+            continue;
+        if (count == 0)
+            break;
+        if (count != sizeof(frame)) {
+            status = 1;
+            break;
+        }
         prepare_input(&model, frame);
         int result = model.api.run(model.ctx, NULL);
         if (result != RKNN_SUCC) {
@@ -283,12 +289,12 @@ int main(int argc, char **argv)
             status = 1;
             break;
         }
-        if (!print_detections(out, boxes, decode(&model, boxes))) {
+        size_t length = encode_detections(json, sizeof(json), boxes, decode(&model, boxes));
+        if (!length || send(STDIN_FILENO, json, length, MSG_NOSIGNAL) != (ssize_t)length) {
             status = 1;
             break;
         }
     }
     close_model(&model);
-    fclose(out);
     return status;
 }

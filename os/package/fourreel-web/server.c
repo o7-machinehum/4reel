@@ -25,6 +25,7 @@
 #endif
 
 #include "depth.h"
+#include "detection.h"
 #include "rve_sad.h"
 #include "http.h"
 
@@ -35,14 +36,12 @@
 #define BMP_BYTES (14 + 40 + 1024 + PIXELS)
 #define FOCUS_BMP_BYTES (14 + 40 + 1024 + RAW_W * RAW_H)
 #define PREVIEW_HEADER_BYTES (8 + 2 * 1024)
-#define MODEL_W (RAW_W / 4)
-#define MODEL_H (RAW_H / 4)
-#define MODEL_INTERVAL_MS 125
 #define FOCUS_INTERVAL_MS 250
 /* Fixed physical labels: the former "Swap cameras" enabled mapping. */
 #define LEFT_CAMERA 1
 #define RIGHT_CAMERA 0
 #define SETTINGS_DIR "/config"
+#define DETECTION_FILE SETTINGS_DIR "/vision.json"
 #define CALIBRATION_FILE SETTINGS_DIR "/4reel-web.calibration"
 #define INDEX_FILE "/usr/share/4reel-web/index.html"
 #define SENSOR_BLACK_LEVEL 16
@@ -124,9 +123,7 @@ struct Server {
     int focus_mode;
     int focus_side;
     uint8_t *focus_bmp;
-    int model_requested;
-    uint32_t model_frame_id;
-    int64_t model_frame_ms;
+    int detection_enabled;
     int exposure;
     int gain;
     int auto_exposure;
@@ -142,7 +139,6 @@ struct Server {
 static struct Server server;
 static uint8_t gray_bmp[BMP_BYTES], color_bmp[BMP_BYTES];
 static uint8_t preview[PREVIEW_HEADER_BYTES + 3 * PIXELS];
-static uint8_t model_frame[8 + MODEL_W * MODEL_H];
 static uint8_t depth_pgm[32 + PIXELS * 2];
 static char json[3072];
 static void init_bmp(uint8_t *out, unsigned width, unsigned height, int depth_palette);
@@ -501,8 +497,7 @@ static void capture_stop(struct Server *state)
     state->focus_bmp = NULL;
     state->capture = 0;
     state->frame = 0;
-    state->model_requested = 0;
-    state->model_frame_ms = 0;
+    detection_stop();
     state->alignment = (struct StereoAlignment){0};
     state->last_pair_ms = 0;
     state->ae_last_frame = 0;
@@ -752,15 +747,13 @@ static unsigned packed_pair(const uint8_t *group)
            ((group[1] >> 4) | ((group[2] & 15U) << 4));
 }
 
-static void make_model_frame(struct Server *state, const struct Camera *camera,
-                             const uint8_t *raw)
+static void make_detection_frame(const struct Camera *camera, const uint8_t *raw, uint8_t *output)
 {
     const uint8_t *palette = gray_bmp + 54;
-    uint8_t *output = model_frame + 8;
-    for (unsigned y = 0; y < MODEL_H; ++y) {
+    for (unsigned y = 0; y < DETECTION_HEIGHT; ++y) {
         const uint8_t *top = raw + y * 4 * camera->stride;
         const uint8_t *bottom = top + camera->stride;
-        for (unsigned x = 0; x < MODEL_W; ++x) {
+        for (unsigned x = 0; x < DETECTION_WIDTH; ++x) {
             unsigned value;
             if (camera->word_raw) {
                 const uint16_t *a = (const uint16_t *)top + x * 4;
@@ -769,14 +762,9 @@ static void make_model_frame(struct Server *state, const struct Camera *camera,
             } else {
                 value = (packed_pair(top + x * 5) + packed_pair(bottom + x * 5)) >> 2;
             }
-            output[y * MODEL_W + MODEL_W - 1 - x] = palette[4 * (value & 255)];
+            output[y * DETECTION_WIDTH + DETECTION_WIDTH - 1 - x] = palette[4 * (value & 255)];
         }
     }
-    put32(model_frame, ++state->model_frame_id);
-    put16(model_frame + 4, MODEL_W);
-    put16(model_frame + 6, MODEL_H);
-    state->model_requested = 0;
-    state->model_frame_ms = monotonic_ms();
 }
 
 static void camera_drain(struct Server *state, int index)
@@ -850,9 +838,13 @@ static void camera_drain(struct Server *state, int index)
         else
             downsample_raw10(camera->image, camera->buffers[buffer.index].data,
                              camera->stride);
-        if (index == LEFT_CAMERA && !state->focus_mode && state->model_requested &&
-            camera->last_frame_ms - state->model_frame_ms >= MODEL_INTERVAL_MS)
-            make_model_frame(state, camera, camera->buffers[buffer.index].data);
+        if (index == LEFT_CAMERA && !state->focus_mode && state->detection_enabled) {
+            uint8_t *input = detection_next_frame(camera->last_frame_ms);
+            if (input) {
+                make_detection_frame(camera, camera->buffers[buffer.index].data, input);
+                detection_submit(camera->last_frame_ms);
+            }
+        }
         double unpack_ms = (monotonic_us() - unpack_start_us) / 1000.0;
         timing_sample(&state->diagnostics.unpack[index], unpack_ms);
         state->diagnostics.decoded_frames[index]++;
@@ -884,11 +876,45 @@ static void camera_drain(struct Server *state, int index)
     }
 }
 
-static int save_calibration(const struct Server *state)
+static int settings_mounted(void)
 {
     struct stat settings, root;
-    if (stat(SETTINGS_DIR, &settings) < 0 || stat("/", &root) < 0 ||
-        settings.st_dev == root.st_dev)
+    return stat(SETTINGS_DIR, &settings) == 0 && stat("/", &root) == 0 &&
+           settings.st_dev != root.st_dev;
+}
+
+static int load_detection_enabled(void)
+{
+    FILE *input = fopen(DETECTION_FILE, "r");
+    if (!input)
+        return 0;
+    /* The device writes the enable flag first, including in existing settings. */
+    char value[6] = "";
+    int parsed = fscanf(input, " { \"enabled\" : %5[a-z]", value);
+    fclose(input);
+    return parsed == 1 && !strcmp(value, "true");
+}
+
+static int save_detection_enabled(int enabled)
+{
+    if (!settings_mounted())
+        return -1;
+    const char *temporary = DETECTION_FILE ".new";
+    FILE *output = fopen(temporary, "w");
+    if (!output)
+        return -1;
+    int failed = fprintf(output, "{\"enabled\":%s}\n", enabled ? "true" : "false") < 0 ||
+                 fflush(output) != 0 || fsync(fileno(output)) != 0;
+    if (fclose(output) != 0 || failed || rename(temporary, DETECTION_FILE) != 0) {
+        unlink(temporary);
+        return -1;
+    }
+    return 0;
+}
+
+static int save_calibration(const struct Server *state)
+{
+    if (!settings_mounted())
         return -1;
 
     const char *temporary = CALIBRATION_FILE ".tmp";
@@ -1232,6 +1258,7 @@ static void status_response(const struct Server *state, struct HttpResponse *res
     int length = snprintf(json, sizeof(json),
         "{\"capture\":%s,\"frame\":%" PRIu64 ",\"pair_delta_ms\":%.3f,"
         "\"mode\":\"%s\",\"focus_camera\":\"%s\","
+        "\"detection_enabled\":%s,\"detection_failed\":%s,"
         "\"exposure\":%d,\"gain\":%d,\"auto_exposure\":%s,"
         "\"ae_level_left\":%d,\"ae_level_right\":%d,"
         "\"ae_clipped_percent\":%.3f,\"swapped\":true,"
@@ -1257,6 +1284,7 @@ static void status_response(const struct Server *state, struct HttpResponse *res
         state->capture ? "true" : "false", state->frame,
         state->frame && !state->focus_mode ? state->pair_delta_ms : -1.0,
         state->focus_mode ? "focus" : "depth", state->focus_side ? "right" : "left",
+        state->detection_enabled ? "true" : "false", detection_failed() ? "true" : "false",
         state->exposure, state->gain,
         state->auto_exposure ? "true" : "false",
         state->ae_level[0], state->ae_level[1], state->ae_clipped_percent,
@@ -1320,6 +1348,31 @@ static void handle_post(const struct HttpRequest *request,
 {
     if (!request->control_header) {
         respond_json(response, 403, "dashboard control header required");
+        return;
+    }
+    if (!strcmp(request->path, "/api/detection")) {
+        int enabled;
+        if (form_int(request, "enabled", &enabled) < 0 || (enabled != 0 && enabled != 1)) {
+            respond_json(response, 400, "enabled must be 0 or 1");
+            return;
+        }
+        int start_capture = enabled && !state->capture && !state->focus_mode;
+        if (start_capture && capture_start(state) < 0) {
+            respond_json(response, 503, state->error);
+            return;
+        }
+        if (enabled != state->detection_enabled) {
+            if (save_detection_enabled(enabled) < 0) {
+                if (start_capture)
+                    capture_stop(state);
+                respond_json(response, 500, "could not save detection setting");
+                return;
+            }
+            state->detection_enabled = enabled;
+            if (!enabled)
+                detection_stop();
+        }
+        respond_ok(response);
         return;
     }
     if (!strcmp(request->path, "/api/capture")) {
@@ -1469,15 +1522,11 @@ static void handle_get(const struct HttpRequest *request,
         respond(response, 200, "application/octet-stream", preview, sizeof(preview));
         return;
     }
-    if (!strcmp(path, "/api/model-frame")) {
-        if (state->capture && !state->focus_mode)
-            state->model_requested = 1;
-        if (!state->model_frame_ms) {
-            respond_json(response, 409, "waiting for a model frame");
-            return;
-        }
+    if (!strcmp(path, "/api/detections")) {
+        size_t length;
+        const uint8_t *data = detection_preview(&length);
         state->http_request_kind = HTTP_REQUEST_IMAGE;
-        respond(response, 200, "application/octet-stream", model_frame, sizeof(model_frame));
+        respond(response, length ? 200 : 204, "application/octet-stream", data, length);
         return;
     }
     if (!strcmp(path, "/api/focus.bmp")) {
@@ -1667,6 +1716,9 @@ int main(int argc, char **argv)
         if (result)
             fprintf(stderr, "accelerometer worker: %s\n", strerror(result));
     }
+    server.detection_enabled = load_detection_enabled();
+    if (server.detection_enabled && capture_start(&server) < 0)
+        fprintf(stderr, "Starting detection capture: %s\n", server.error);
     int result = serve(bind_address);
     if (accelerometer.started) {
         pthread_mutex_lock(&accelerometer.lock);

@@ -103,8 +103,7 @@
   <main>
     <div id="error" role="alert" hidden></div>
     <nav class="tabs" role="tablist" aria-label="Camera tools">
-      <button id="tab-view" role="tab" aria-selected="true" aria-controls="panel-view" data-tab="view">Viewing / Depth</button>
-      <button id="tab-models" role="tab" aria-selected="false" aria-controls="panel-models" tabindex="-1" data-tab="models">Models</button>
+      <button id="tab-view" role="tab" aria-selected="true" aria-controls="panel-view" data-tab="view">Computer vision</button>
       <button id="tab-profiling" role="tab" aria-selected="false" aria-controls="panel-profiling" tabindex="-1" data-tab="profiling">Profiling</button>
       <button id="tab-calibration" role="tab" aria-selected="false" aria-controls="panel-calibration" tabindex="-1" data-tab="calibration">Calibration</button>
       <button id="tab-focus" role="tab" aria-selected="false" aria-controls="panel-focus" tabindex="-1" data-tab="focus">Focus</button>
@@ -141,31 +140,28 @@
         </div>
       </div>
     </section>
+    <section class="panel" aria-labelledby="models-title">
+      <h2 id="models-title">YOLOv5 Nano detections</h2>
+      <div class="grid">
+        <figure>
+          <div class="photo">
+            <canvas id="models-frame" width="640" height="400" role="img" aria-label="Latest left camera frame analyzed by YOLOv5" hidden></canvas>
+            <span id="models-empty" class="empty">Waiting for an analyzed frame</span>
+          </div>
+          <figcaption>Latest analyzed frame · Left camera</figcaption>
+        </figure>
+        <div>
+          <label><input id="detection-enabled" type="checkbox"> Run object detection</label>
+          <p id="models-status" role="status"></p>
+          <ul id="models-detections" aria-label="Detected objects"></ul>
+        </div>
+      </div>
+    </section>
     <section class="panel" aria-labelledby="acc-title">
       <h2 id="acc-title">Accelerometer</h2>
       <p id="accel" aria-live="polite">Waiting for sensor data…</p>
       <p class="muted">Values are sensor-axis acceleration in m/s², not world coordinates.</p>
     </section>
-    </div>
-    <div id="panel-models" role="tabpanel" aria-labelledby="tab-models" hidden>
-      <section class="panel" aria-labelledby="models-title">
-        <h2 id="models-title">YOLOv5 detections</h2>
-        <div class="grid">
-          <figure>
-            <div class="photo">
-              <canvas id="models-frame" width="640" height="400" role="img" aria-label="Latest left camera frame analyzed by YOLOv5" hidden></canvas>
-              <span id="models-empty" class="empty">Waiting for an analyzed frame</span>
-            </div>
-            <figcaption>Latest analyzed frame · Left camera</figcaption>
-          </figure>
-          <div>
-            <p><a href="http://192.168.77.1:8080/models">Configure models</a></p>
-            <p id="models-status" role="status"></p>
-            <ul id="models-detections" aria-label="Detected objects"></ul>
-            <p id="models-trigger"></p>
-          </div>
-        </div>
-      </section>
     </div>
     <div id="panel-profiling" role="tabpanel" aria-labelledby="tab-profiling" hidden>
     <section class="panel" aria-labelledby="diag-title">
@@ -249,8 +245,15 @@
     let settingsDirty = false;
     let actionError = '';
     let statusRequest = null;
-    let modelsRequest = false;
+    let detectionRequest = false;
     const cameraTone = { lut: null, updated: 0 };
+    const cocoLabels = (
+      "person|bicycle|car|motorcycle|airplane|bus|train|truck|boat|traffic light|fire hydrant|stop sign|parking meter|bench|bird|cat|dog|horse|sheep|cow|" +
+      "elephant|bear|zebra|giraffe|backpack|umbrella|handbag|tie|suitcase|frisbee|skis|snowboard|sports ball|kite|baseball bat|baseball glove|" +
+      "skateboard|surfboard|tennis racket|bottle|wine glass|cup|fork|knife|spoon|bowl|banana|apple|sandwich|orange|broccoli|carrot|hot dog|pizza|donut|" +
+      "cake|chair|couch|potted plant|bed|dining table|toilet|tv|laptop|mouse|remote|keyboard|cell phone|microwave|oven|toaster|sink|refrigerator|" +
+      "book|clock|vase|scissors|teddy bear|hair drier|toothbrush"
+    ).split("|");
     const modelTone = { lut: null, updated: 0 };
     const modelPixels = document.createElement('canvas');
     modelPixels.width = 320;
@@ -265,7 +268,7 @@
 
     function selectTab(name) {
       activeTab = name;
-      $('preview-contrast').hidden = name !== 'view' && name !== 'models';
+      $('preview-contrast').hidden = name !== 'view';
       for (const button of document.querySelectorAll('[role=tab]')) {
         const selected = button.dataset.tab === name;
         button.setAttribute('aria-selected', String(selected));
@@ -273,7 +276,7 @@
         $(`panel-${button.dataset.tab}`).hidden = !selected;
       }
       shownFrame = focusShownFrame = -1;
-      if (name === 'models') refreshModels();
+      if (name === 'view') refreshDetections();
     }
     const tabs = [...document.querySelectorAll('[role=tab]')];
     for (const [index, button] of tabs.entries()) {
@@ -572,14 +575,12 @@
       }
     }
 
-    function drawModelFrame(encoded, detections, labels) {
-      const gray = atob(encoded);
-      if (gray.length !== modelPixels.width * modelPixels.height) throw new Error('Invalid model frame');
+    function drawModelFrame(gray, detections) {
       const contrast = $('display-contrast').checked;
-      if (contrast) refreshTone(modelTone, gray.length, index => gray.charCodeAt(index), 0, 1);
+      if (contrast) refreshTone(modelTone, gray.length, index => gray[index], 0, 1);
       const image = modelPixelContext.createImageData(modelPixels.width, modelPixels.height);
       for (let i = 0, j = 0; i < gray.length; i++, j += 4) {
-        const value = gray.charCodeAt(i);
+        const value = gray[i];
         image.data[j] = image.data[j + 1] = image.data[j + 2] = contrast ? modelTone.lut[value] : value;
         image.data[j + 3] = 255;
       }
@@ -595,7 +596,7 @@
         const x = left * canvas.width / 1000;
         const y = top * canvas.height / 1000;
         context.strokeRect(x, y, (right - left) * canvas.width / 1000, (bottom - top) * canvas.height / 1000);
-        const text = `${labels[detection.class_id]} ${detection.confidence / 10}%`;
+        const text = `${cocoLabels[detection.class_id]} ${detection.confidence / 10}%`;
         const labelWidth = context.measureText(text).width + 8;
         const labelX = Math.min(x, canvas.width - labelWidth);
         const labelY = Math.max(0, y - 18);
@@ -606,43 +607,52 @@
       }
     }
 
-    async function refreshModels() {
-      if (activeTab !== 'models' || document.hidden || modelsRequest) return;
-      modelsRequest = true;
+    function clearDetections(message) {
+      $('models-frame').hidden = true;
+      $('models-empty').hidden = false;
+      $('models-empty').textContent = message;
+      $('models-detections').replaceChildren();
+      $('models-status').textContent = '';
+    }
+
+    async function refreshDetections() {
+      if (!state.detection_enabled || !previewVisible() || state.detection_failed || detectionRequest) return;
+      detectionRequest = true;
       try {
-        const response = await checked(await fetch('http://192.168.77.1:8080/models/preview', {
+        const response = await checked(await fetch('/api/detections', {
           cache: 'no-store', signal: AbortSignal.timeout(1500)
         }));
-        const { report, labels, frame } = await response.json();
-        if (activeTab !== 'models') return;
-        const model = report?.settings.model === 'detail' ? 'Detail' : 'Nano';
-        $('models-title').textContent = report ? `YOLOv5 ${model} detections` : 'YOLOv5 detections';
-        const detections = report?.detections || [];
-        const statuses = {
-          disabled: 'Object detection is off.',
-          waiting_for_camera: 'Waiting for stereo capture.',
-          detecting: detections.length ? '' : 'No objects detected.',
-          worker_failed: 'YOLOv5 inference failed.'
-        };
-        $('models-status').textContent = report ? statuses[report.status] : 'YOLOv5 is unavailable on this device.';
+        if (!state.detection_enabled || !previewVisible() || state.detection_failed) return;
+        if (response.status === 204) {
+          clearDetections('Waiting for an analyzed frame');
+          return;
+        }
+        const data = new Uint8Array(await response.arrayBuffer());
+        const pixels = modelPixels.width * modelPixels.height;
+        const detections = JSON.parse(new TextDecoder().decode(data.subarray(pixels)));
+        if (!state.detection_enabled || !previewVisible() || state.detection_failed) return;
+        drawModelFrame(data.subarray(0, pixels), detections);
+        $('models-frame').hidden = false;
+        $('models-empty').hidden = true;
+        $('models-status').textContent = detections.length ? '' : 'No objects detected.';
         $('models-detections').replaceChildren(...detections.map(item => {
           const entry = document.createElement('li');
-          entry.textContent = `${labels[item.class_id]} · ${item.confidence / 10}%`;
+          entry.textContent = `${cocoLabels[item.class_id]} · ${item.confidence / 10}%`;
           return entry;
         }));
-        const trigger = report?.latest_trigger;
-        $('models-trigger').textContent = trigger
-          ? `Last trigger: ${labels[trigger.class_id]} · ${report.trigger_count} since service start`
-          : '';
-        if (frame) drawModelFrame(frame, detections, labels);
-        $('models-frame').hidden = !frame;
-        $('models-empty').hidden = Boolean(frame);
       } catch {
-        $('models-status').textContent = 'Could not reach the model service.';
+        if (state.detection_enabled && previewVisible()) clearDetections('Detection preview unavailable');
       } finally {
-        modelsRequest = false;
+        detectionRequest = false;
       }
     }
+
+    $('detection-enabled').addEventListener('change', event => {
+      const control = event.currentTarget;
+      const enabled = control.checked;
+      action(control, () => post('/api/detection', {enabled: enabled ? '1' : '0'}),
+        message => { control.checked = Boolean(state.detection_enabled); showError(message); });
+    });
 
     $('focus-image').onload = () => {
       $('focus-image').hidden = !(state.capture && state.mode === 'focus');
@@ -696,6 +706,10 @@
       const focusing = next.mode === 'focus';
       const depthRunning = next.capture && !focusing;
       const focusRunning = next.capture && focusing;
+      if (!$('detection-enabled').disabled) $('detection-enabled').checked = next.detection_enabled;
+      if (!next.detection_enabled) clearDetections('Object detection is off');
+      else if (!depthRunning) clearDetections('Waiting for depth capture');
+      else if (next.detection_failed) clearDetections('Inference failed. Retrying…');
       $('capture').textContent = depthRunning ? 'Stop depth capture' : 'Start depth capture';
       $('capture').setAttribute('aria-pressed', String(Boolean(depthRunning)));
       $('capture-mode').textContent = focusing
@@ -913,7 +927,7 @@
 
     poll();
     pollPreview();
-    setInterval(refreshModels, 125);
+    setInterval(refreshDetections, 125);
   </script>
 </body>
 </html>
