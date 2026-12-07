@@ -5,6 +5,13 @@ case "${1-}" in
 	start)
 		if [ -d /sys/class/net/eth0 ]; then
 			ip link set eth0 up
+			# J3 green shows 100 Mb/s and yellow flashes on RX or TX.
+			echo stmmac-0:02:100Mbps > /sys/class/leds/green:lan/trigger
+			activity=/sys/class/leds/yellow:activity
+			echo netdev > "$activity/trigger"
+			echo eth0 > "$activity/device_name"
+			echo 1 > "$activity/rx"
+			echo 1 > "$activity/tx"
 			start-stop-daemon -S -b -m -p /run/4reel-dhcp.pid -x /bin/busybox -- udhcpc -f -i eth0
 		fi
 		start-stop-daemon -S -b -m -p /run/4reel-ntp.pid -x /bin/busybox -- ntpd -n -p pool.ntp.org

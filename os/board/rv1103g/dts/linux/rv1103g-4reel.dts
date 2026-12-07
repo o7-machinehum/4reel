@@ -3,6 +3,7 @@
 /dts-v1/;
 
 #include "rv1103.dtsi"
+#include <dt-bindings/leds/common.h>
 
 / {
 	model = "4reel rv1103g1";
@@ -20,6 +21,22 @@
 	memory@0 {
 		device_type = "memory";
 		reg = <0x00000000 0x04000000>;
+	};
+
+	leds {
+		compatible = "gpio-leds";
+
+		led-0 {
+			gpios = <&gpio1 RK_PC6 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_LAN;
+		};
+
+		led-1 {
+			gpios = <&gpio1 RK_PD0 GPIO_ACTIVE_LOW>;
+			color = <LED_COLOR_ID_YELLOW>;
+			function = LED_FUNCTION_ACTIVITY;
+		};
 	};
 
 	/* Each sensor has its own free-running 24 MHz oscillator. */
