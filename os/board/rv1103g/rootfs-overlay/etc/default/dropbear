@@ -1,2 +1,0 @@
-# Listen on the standard SSH port for Ethernet and USB.
-DROPBEAR_ARGS="-p 22"
