@@ -8,7 +8,7 @@ The JST connecter can be used to send data UART to an Arduino, ESP32, etc. The s
 ## System Overview
 
 ![4reel RV1103 board block diagram](img/system-overview.svg)
-
+Find the OS here: https://github.com/o7-machinehum/rkos
 
 ## Repo structure
 ``` bash
